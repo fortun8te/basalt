@@ -103,6 +103,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) std::max<int64_t>(n_tok, MAXT));
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
+    // The rows this layer reads and writes are the model's width: Flash-Next's H (2560) on a 2048-wide model puts every
+    // row after the first at the wrong offset (upstream issue #1279).
+    const int64_t W = native ? (int64_t) lay.fmt[(size_t) d.layers].n_embd : (int64_t) H;
     const size_t act_stride = native ? native_act_stride() : 0;   // an EXL3 layer's activation is its floats
     const int64_t H = (int64_t) lay.fmt[(size_t) d.layers].n_embd;   // the model's width: x_f's and out's row stride
     if (native && d.nact_multi.size() < (size_t) std::max<int64_t>(n_tok, MAXT) * act_stride)
@@ -270,11 +273,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             for (int64_t j = t * k; j < (t + 1) * k; ++j) cpu |= kind[j] < 0 && ids[j] >= 0;
             if (!cpu) continue;
             if (native && basalt::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
-                act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                act_quant_any(x_f + (size_t) t * (size_t) W, W, d.act_multi[(size_t) t]);
             else if (native)
-                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * act_stride);
+                native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * (size_t) W, d.nact_multi.data() + (size_t) t * act_stride);
             else
-                act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                act_quant_q8_1(x_f + (size_t) t * (size_t) W, W, d.act_multi[(size_t) t]);
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
@@ -283,9 +286,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         for (int64_t j = 0; j < k; ++j) {
             const int64_t i = t * k + j;
             const int64_t e = ids[i];
-            float* row = out + (size_t) i * H;
+            float* row = out + (size_t) i * (size_t) W;
             if (e < 0 && ext) {             // dropped by the route tail skip: no work, no contribution
-                std::memset(row, 0, (size_t) H * sizeof(float));
+                std::memset(row, 0, (size_t) W * sizeof(float));
                 continue;
             }
             if (e < 0 || e >= d.n_expert) {
@@ -305,7 +308,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 // ext: the GPU reads only the CPU rows
                 if (!(ext || (kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
                       (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
-                    std::memset(row, 0, (size_t) H * sizeof(float));
+                    std::memset(row, 0, (size_t) W * sizeof(float));
                 continue;
             }
             ++d.cache_refused;
@@ -441,7 +444,10 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             d.fail = "the hit path has no fp32 activation scales";
             return;
         }
-        basalt::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale, basalt::kernels::cpu::H,
+        basalt::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale,
+                                              basalt::kernels::cpu::expert_layout().native
+                                                  ? (int64_t) basalt::kernels::cpu::expert_layout().fmt[(size_t) d.layers].n_embd
+                                                  : (int64_t) basalt::kernels::cpu::H,
                                               cs);
         basalt::kernels::moe_hit_grouped_s2(d.cache_base, d.d_slot, d.d_dst, d.n_hits, d.cache_blob,
                 d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);

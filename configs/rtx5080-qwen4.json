@@ -13,7 +13,6 @@
     "prompt-cache": 10,
     "conversation-cache-mib": 24576,
     "conversation-cache-min-tokens": 4096,
-    "conversation-cache-slots": 24,
-    "exp": "q4_between=8192"
+    "conversation-cache-slots": 24
   }
 }

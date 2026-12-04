@@ -73,7 +73,7 @@ This gate caught upstream bug #1279: CPU experts were strided at the wrong row w
 - GDN mid-chain split tuned for 84 SMs: +2% without drafting, +1-2% with MTP.
 - Fused hc read takes the down sums from L2 for windows of up to two tokens.
 - Prefill fixes from upstream PRs #1208 and #1227.
-- Long prompts are read in 8K-token parts between other chats' decode steps (`--exp q4_between=8192`). With 4 chats running and a 120K prompt arriving, the other chats pause at most 1.4 s instead of 15 s. Cost: the long prompt's first token arrives about 9 s later (15 s to 24 s).
+- (Off by default, unsafe for now: under real agent traffic it crashed with "a prompt's loan is still out".) Long prompts are read in 8K-token parts between other chats' decode steps (`--exp q4_between=8192`). With 4 chats running and a 120K prompt arriving, the other chats pause at most 1.4 s instead of 15 s. Cost: the long prompt's first token arrives about 9 s later (15 s to 24 s).
 - DFlash2 block-input tap, upstreamed as PR #1296. Measured gains for DFlash2: +34%, +142%, +20%.
 
 ## What we tried and rejected
@@ -110,8 +110,7 @@ Example config (host, port and model path are examples; change them for your mac
     "resident-experts": true,
     "expert-cache": "auto",
     "ram-reserve-mib": 4096,
-    "prompt-cache": 10,
-    "exp": "q4_between=8192"
+    "prompt-cache": 10
   }
 }
 ```
@@ -123,5 +122,5 @@ basalt serve --config cfg.json
 ## Rollback and notes
 
 - Patches live as separate commits on this branch on top of upstream main, so each can be dropped or upstreamed on its own. Our DFlash2 tap patch was dropped once upstream merged it (891bfb62).
-- Removing `q4_between=8192` from `exp` restores single-pass reading of long prompts, where other chats freeze for about 15 s during a 120K prompt.
+- `--exp q4_between=8192` is off: it crashed under real agent traffic. Without it, other chats pause while a long prompt reads (about 15 s for 120K).
 - All numbers come from one machine, measured on 4 Dec 2026. Nothing else is recorded here.

@@ -4,6 +4,10 @@
 
 #include "qfn_engine.hpp"
 
+#include "basalt/core/diag.hpp"
+
+#include <limits>
+
 namespace basalt::models::qwen4exp::serve {
 
 class QfnSession final : public basalt::model::BatchSession {
@@ -14,7 +18,13 @@ public:
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
-    int prefill_window_rows() const override { return 0; }
+    // --exp q4_between=N: a prompt read while other slots decode goes in parts of N tokens on the serving thread, their
+    // windows running between the parts (shared engine: session_engine's `between` reads), so a long prompt no longer
+    // holds every other chat for its whole read. 0 (the default): the read owns the card until it ends. A read on an
+    // idle engine stays whole either way.
+    int prefill_window_rows() const override { return (int) basalt::core::exp_flag("q4_between", 0); }
+    int prefill_alone_rows() const override { return 0; }
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     basalt::model::Result prepare() override { return {}; }
     int batch_rows() const override;
     int round_rows(int slots) const override;

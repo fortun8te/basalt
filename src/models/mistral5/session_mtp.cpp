@@ -37,7 +37,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
 // `n` drafts in a chain (launches only): step j at position io[j] embeds token io[kMaxDrafts + j] beside the state (the
 // model's at the anchor's row before for the first step, the block's own after), runs the block and draws its pick
 // greedily with its log probability.
-void Session::draft_chain(int n) {
+void Session::draft_chain(int n, int64_t keys) {
     const MtpWeights& mt = *m_.mtp();
     Work& w = ds_.w;
     const int E = g_.n_embd;
@@ -52,12 +52,13 @@ void Session::draft_chain(int n) {
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
+        moe_start(w, mt.moe, w.xr, 1, true);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
-        sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, m_.context(), w.upd);
+        sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
         add(ds_.x, w.upd, ds_.res, E, stream_);
         bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
-        moe(w, mt.moe, w.xr, 1, true, w.routed);
+        moe_finish(w, mt.moe, 1, true, w.routed);
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
@@ -83,23 +84,27 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     ds_.io_h[kMaxDrafts] = anchor;
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (!m_.experts()->begin_draft(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    const int64_t keys = keys_of(pos - 1 + n - 1);
+    const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
     try {
-        auto it = ds_.graphs.find(n);
+        auto it = ds_.graphs.find(key);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(n).second) {
-            draft_chain(n);
+        } else if (ds_.direct.insert(key).second) {
+            draft_chain(n, keys);
         } else {
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n);
+            draft_chain(n, keys);
             if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            ds_.graphs.emplace(n, std::move(gr));
+            ds_.graphs.emplace(key, std::move(gr));
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
     }
+    m_.experts()->issue_draft_copies();
+    m_.experts()->end_draft(1, stream_);
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
     ds_.pending = n;

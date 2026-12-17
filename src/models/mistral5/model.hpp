@@ -17,8 +17,8 @@
 namespace basalt::models::mistral5 {
 
 constexpr int64_t kDefaultContext = 32768;
-/// MTP drafts after an anchor at most (the pack's depth caps it).
-constexpr int kMaxDrafts = 3;
+/// MTP drafts after an anchor at most (default --spec 4 drafts 3; explicit --spec up to 8 drafts 7).
+constexpr int kMaxDrafts = 7;
 
 /// An MXFP8 matrix (type 46) [rows][K] on the card.
 struct Mx8 {

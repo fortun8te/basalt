@@ -41,6 +41,7 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
+    int mtp_log_rows = 0;
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
     // mapped: the bell, the experts' inputs [kRows][width], the choices [kMoePairs], the host's rows [kMoePairs][width]
     MoeBell* bell = nullptr;
@@ -215,29 +216,50 @@ struct TierExperts::Impl {
         const auto t0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
         tier->settle();
         if (!place(stream, err)) return false;
-        if (log_rows <= 0) {
+        if (log_rows <= 0 && mtp_log_rows <= 0) {
             if (pr) prof::get().learn_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count(), std::memory_order_relaxed);
             return true;
         }
         const int n = log_rows * k;
-        tier->begin_token(log_rows);
+        tier->begin_token(std::max(log_rows, 1));
         int32_t uniq[kMoePairs];
-        for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
+        if (log_rows > 0) {
+            for (int l = 0; l < learn_layers; ++l) {
+                const int32_t* ids = h_log + (size_t) l * kMoePairs;
+                int nu = 0;
+                for (int i = 0; i < n; ++i) {
+                    const int32_t e = ids[i];
+                    if (e < 0) continue;
+                    bool seen = false;
+                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
+                    if (!seen) uniq[nu++] = e;
+                }
+                if (nu == 0) continue;
+                core::ExpertTier::Lookup lk;
+                if (!tier->lookup(l, uniq, nu, lk, err)) return false;
+                tier->promote(l, lk);
+            }
+        }
+        if (mtp_log_rows > 0 && learn_layers < n_layers) {
+            const int l = learn_layers;
+            const int nm = std::min(mtp_log_rows * k, kMoePairs);
             const int32_t* ids = h_log + (size_t) l * kMoePairs;
             int nu = 0;
-            for (int i = 0; i < n; ++i) {
+            for (int i = 0; i < nm; ++i) {
                 const int32_t e = ids[i];
                 if (e < 0) continue;
                 bool seen = false;
                 for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
                 if (!seen) uniq[nu++] = e;
             }
-            if (nu == 0) continue;
-            core::ExpertTier::Lookup lk;
-            if (!tier->lookup(l, uniq, nu, lk, err)) return false;
-            tier->promote(l, lk);
+            if (nu > 0) {
+                core::ExpertTier::Lookup lk;
+                if (!tier->lookup(l, uniq, nu, lk, err)) return false;
+                tier->promote(l, lk);
+            }
         }
         log_rows = 0;
+        mtp_log_rows = 0;
         if (pr) prof::get().learn_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count(), std::memory_order_relaxed);
         return true;
     }
@@ -318,6 +340,25 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
     return p.learn(stream, err);
 }
 
+bool TierExperts::begin_draft(std::string& err) {
+    Impl& p = *impl_;
+    if (!p.off) return true;
+    if (failed(err)) return false;
+    p.wake();
+    return true;
+}
+
+void TierExperts::end_draft(int rows, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (!p.off || p.learn_layers >= p.n_layers) return;
+    p.mtp_log_rows = rows;
+    const size_t off = (size_t) p.learn_layers * kMoePairs;
+    if (const cudaError_t ce = cudaMemcpyAsync(p.h_log + off, p.d_log + off, (size_t) p.k * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, stream);
+        ce != cudaSuccess)
+        p.fail(std::string("mtp choice log read-back: ") + cudaGetErrorString(ce));
+}
+
 void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream) {
     Impl& p = *impl_;
     moe_ring(ids, rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
@@ -341,7 +382,13 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
     if (!p.off) return;
-    for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
+    for (int l = 0; l < p.learn_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
+}
+
+void TierExperts::issue_draft_copies() {
+    Impl& p = *impl_;
+    if (!p.off) return;
+    for (int l = p.learn_layers; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
 }
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {

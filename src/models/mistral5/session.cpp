@@ -86,8 +86,8 @@ void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&&
         c.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
     }
     if (mtp) {
-        o.mtp.fmt = KvFmt::Bf16;
-        o.mtp.kv = (uint8_t*) a((size_t) context * kv_row_bytes(KvFmt::Bf16));
+        o.mtp.fmt = kv;
+        o.mtp.kv = (uint8_t*) a((size_t) context * kv_row_bytes(kv));
         o.mtp.idx = (uint8_t*) a((size_t) context * kIdxRowBytes);
     }
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
@@ -204,7 +204,7 @@ bool Session::init(std::string& err) {
         cudaMemsetAsync(c.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
     }
     if (mtp_cache_.kv) {
-        cudaMemsetAsync(mtp_cache_.kv, 0, (size_t) m_.context() * kv_row_bytes(KvFmt::Bf16), stream_);
+        cudaMemsetAsync(mtp_cache_.kv, 0, (size_t) m_.context() * kv_row_bytes(mtp_cache_.fmt), stream_);
         cudaMemsetAsync(mtp_cache_.idx, 0, (size_t) m_.context() * kIdxRowBytes, stream_);
     }
     cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);

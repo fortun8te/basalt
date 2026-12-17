@@ -347,7 +347,7 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        ram_pins_ = core::pin_ram_spans(ram_allocations_, s_.map_ram);
         if (host_pinned)
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;

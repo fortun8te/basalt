@@ -193,8 +193,8 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (rows <= kRows && ring && m_.experts()->off_card()) {
-        m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
         m_.experts()->run_pcie(mw.layer, rows, w.exq, w.ex_rows, stream_);
+        m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
     }
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);

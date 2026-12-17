@@ -30,14 +30,6 @@ namespace cpu = kernels::cpu;
 namespace {
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
-constexpr int kPcieMaxCap = 16;
-
-struct PciePlan {
-    unsigned long long ptr[kPcieMaxCap];
-    int32_t start[kPcieMaxCap + 1];
-    int32_t dst[kMoePairs];
-    int32_t tok[kMoePairs];
-};
 
 float env_pcie_frac() {
     const char* s = std::getenv("MISTRAL5_PCIE_FRAC");
@@ -54,12 +46,16 @@ struct TierExperts::Impl {
     int device = 0;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     bool off = false;
-    // PCIe 5.0 off-card split: copies heavy multi-row misses to VRAM staging and runs native_expert_grouped in parallel with CPU
-    cudaStream_t pcie_stream = nullptr;
+    // Zero-copy PCIe 5.0 off-card split: host publishes Host VMM / mapped RAM device aliases via `plan_done`
+    // before launching the CPU pool; main stream fetches blobs with a coalesced copy kernel and runs
+    // native_expert_grouped concurrently with the CPU pool (zero extra CUDA streams, deadlock-free on WDDM).
     uint8_t* pcie_buf = nullptr;
     void* pcie_scr = nullptr;
     PciePlan* h_plan = nullptr;
+    PciePlan* h_plan_dev = nullptr;
     PciePlan* d_plan = nullptr;
+    unsigned long long* d_pcie_src = nullptr;
+    int32_t* d_pcie_ng = nullptr;
     bk::NativeExpertLayout pcie_layout{};
     size_t pcie_stride = 0;
     size_t pcie_blob_bytes = 0;
@@ -72,6 +68,7 @@ struct TierExperts::Impl {
     unsigned long long* h_tab = nullptr;
     std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
+    std::vector<const uint8_t*> dev_blob; // [layer * n_expert + e] zero-copy device alias of a pinned RAM expert
     bool tables = false;
     // the windows' choices: device [layer][kMoePairs] and pinned host; the rows of the window whose log is pending
     int32_t* d_log = nullptr;
@@ -133,9 +130,11 @@ struct TierExperts::Impl {
         }
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
-        if (pcie_stream) cudaStreamDestroy(pcie_stream);
         if (pcie_buf) cudaFree(pcie_buf);
         if (pcie_scr) cudaFree(pcie_scr);
+        if (d_plan) cudaFree(d_plan);
+        if (d_pcie_src) cudaFree(d_pcie_src);
+        if (d_pcie_ng) cudaFree(d_pcie_ng);
         if (h_plan) cudaFreeHost(h_plan);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
@@ -154,9 +153,10 @@ struct TierExperts::Impl {
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
-    // On the doorbell's thread: split the layer's off-card misses between PCIe DMA + GPU (heaviest multi-row experts)
-    // and the CPU pool (remaining single-row experts), running both concurrently while the main stream runs the mixer.
-    void run(int layer, int rows) {
+    // On the doorbell's thread: split the layer's off-card misses between GPU zero-copy PCIe fetch (heaviest
+    // multi-row experts) and the CPU pool (remaining experts), publishing `plan_done` immediately so the GPU
+    // fetches and computes its share in parallel with the CPU pool.
+    void run(int layer, int rows, uint32_t visit) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
         std::memset(bell->pcie_mask, 0, sizeof(bell->pcie_mask));
@@ -164,10 +164,11 @@ struct TierExperts::Impl {
         struct Miss {
             int e;
             int cnt;
+            bool mappable;
             int pairs[kRows];
         };
         Miss misses[kMoePairs];
-        int nm = 0;
+        int nm = 0, n_map = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p];
             if (e < 0 || e >= n_expert || on_card[base + e]) continue;
@@ -176,36 +177,39 @@ struct TierExperts::Impl {
                 idx = nm++;
                 misses[idx].e = e;
                 misses[idx].cnt = 0;
+                misses[idx].mappable = dev_blob[base + e] != nullptr;
+                n_map += misses[idx].mappable ? 1 : 0;
             }
             Miss& m = misses[idx];
             if (m.cnt < kRows) m.pairs[m.cnt++] = p;
         }
         if (nm == 0) {
             bell->pcie_ng = 0;
+            std::atomic_ref<uint32_t>(bell->plan_done).store(visit, std::memory_order_release);
             return;
         }
 
         int n_pcie = 0;
-        if (pcie_cap > 0 && pcie_frac > 0.f) {
+        if (pcie_cap > 0 && pcie_frac > 0.f && n_map > 0) {
             int want = pcie_frac >= 0.99f ? nm : (int) std::lround((double) nm * (double) pcie_frac);
             if (want == 0 && pcie_frac >= 0.35f && nm >= 2) want = 1;
-            n_pcie = std::min(want, std::min(nm, pcie_cap));
+            n_pcie = std::min(want, std::min(n_map, pcie_cap));
         }
         if (n_pcie > 0 && n_pcie < nm) {
-            std::nth_element(misses, misses + n_pcie, misses + nm,
-                             [](const Miss& a, const Miss& b) { return a.cnt > b.cnt; });
+            std::nth_element(misses, misses + n_pcie, misses + nm, [](const Miss& a, const Miss& b) {
+                if (a.mappable != b.mappable) return a.mappable > b.mappable;
+                return a.cnt > b.cnt;
+            });
+        } else if (n_pcie > 0 && n_pcie == nm && n_map < nm) {
+            std::partition(misses, misses + nm, [](const Miss& a) { return a.mappable; });
         }
 
         const bool pr = prof::on();
-        const auto t0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
-
         if (n_pcie > 0) {
             int ne = 0;
             for (int g = 0; g < n_pcie; ++g) {
                 const Miss& m = misses[g];
-                uint8_t* dst = pcie_buf + (size_t) g * pcie_stride;
-                cudaMemcpyAsync(dst, blob[base + m.e], pcie_blob_bytes, cudaMemcpyHostToDevice, pcie_stream);
-                h_plan->ptr[g] = (unsigned long long) dst;
+                h_plan->ptr[g] = (unsigned long long) dev_blob[base + m.e];
                 h_plan->start[g] = ne;
                 for (int i = 0; i < m.cnt; ++i) {
                     const int p = m.pairs[i];
@@ -216,11 +220,12 @@ struct TierExperts::Impl {
                 }
             }
             h_plan->start[n_pcie] = ne;
-            (void) cudaStreamQuery(pcie_stream);
             if (pr) prof::get().pcie_exp.fetch_add(n_pcie, std::memory_order_relaxed);
         }
         bell->pcie_ng = n_pcie;
+        std::atomic_ref<uint32_t>(bell->plan_done).store(visit, std::memory_order_release);
 
+        const auto t0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
         const int n_cpu_miss = nm - n_pcie;
         if (n_cpu_miss > 0) {
             bool quant[kRows] = {};
@@ -249,11 +254,6 @@ struct TierExperts::Impl {
             tier->pool()->finish_split_multi_native();
         }
 
-        if (n_pcie > 0) {
-            if (const cudaError_t ce = cudaStreamSynchronize(pcie_stream); ce != cudaSuccess)
-                fail(std::string("pcie dma sync: ") + cudaGetErrorString(ce));
-        }
-
         if (pr) {
             const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count();
             auto& c = prof::get();
@@ -278,7 +278,7 @@ struct TierExperts::Impl {
             if (const uint32_t w = ring.load(std::memory_order_acquire)) {
                 const uint32_t visit = ticket.load(std::memory_order_relaxed);
                 ring.store(0, std::memory_order_relaxed);
-                run((int) (w >> 8 & 0xffu), (int) (w >> 16));
+                run((int) (w >> 8 & 0xffu), (int) (w >> 16), visit);
                 fin.store(visit, std::memory_order_release);
                 busy = std::chrono::steady_clock::now();
                 continue;
@@ -328,6 +328,7 @@ struct TierExperts::Impl {
                 h_tab[base + e] = t;
                 on_card[base + e] = t != 0;
                 blob[base + e] = hb;
+                dev_blob[base + e] = t != 0 ? nullptr : tier->device_alias(l, e);
             }
         }
         tables = true;
@@ -427,9 +428,11 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.pcie_blob_bytes = p.pcie_layout.bytes;
     p.pcie_stride = (p.pcie_blob_bytes + 255) & ~size_t(255);
     const unsigned pcie_mapped = cudaHostAllocMapped | cudaHostAllocPortable;
-    if (p.pcie_frac > 0.f && cudaStreamCreateWithFlags(&p.pcie_stream, cudaStreamNonBlocking) == cudaSuccess &&
-        cudaHostAlloc((void**) &p.h_plan, sizeof(PciePlan), pcie_mapped) == cudaSuccess &&
-        cudaHostGetDevicePointer((void**) &p.d_plan, p.h_plan, 0) == cudaSuccess &&
+    if (p.pcie_frac > 0.f && cudaHostAlloc((void**) &p.h_plan, sizeof(PciePlan), pcie_mapped) == cudaSuccess &&
+        cudaHostGetDevicePointer((void**) &p.h_plan_dev, p.h_plan, 0) == cudaSuccess &&
+        cudaMalloc(&p.d_plan, sizeof(PciePlan)) == cudaSuccess &&
+        cudaMalloc(&p.d_pcie_src, (size_t) kPcieMaxCap * sizeof(unsigned long long)) == cudaSuccess &&
+        cudaMalloc(&p.d_pcie_ng, sizeof(int32_t)) == cudaSuccess &&
         cudaMalloc(&p.pcie_scr, bk::native_expert_scratch_bytes(p.pcie_layout, kMoePairs)) == cudaSuccess) {
         for (int cap : {kPcieMaxCap, 8, 4}) {
             if (cudaMalloc(&p.pcie_buf, (size_t) cap * p.pcie_stride) == cudaSuccess) {
@@ -444,6 +447,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
     p.blob.assign(tab_n, nullptr);
+    p.dev_blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) kMoePairs);
     p.job_of.assign((size_t) g.n_expert, -1);
     p.acts = (uint8_t*) platform::alloc_aligned((size_t) kRows * cpu::kNativeActBytes, 64);
@@ -481,10 +485,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.off = true;
     p.learn_layers = g.n_moe;
     if (p.off) {
+        size_t n_map = 0;
+        for (const uint8_t* db : p.dev_blob) n_map += db != nullptr;
         p.server = std::thread([&p] { p.serve(); });
         basalt::log::info("basalt mistral5",
-                          "experts: the card's from its tables, the others through the doorbell (%d pool workers, pcie_cap=%d frac=%.2f)",
-                          tier.pool()->workers(), p.pcie_cap, p.pcie_frac);
+                          "experts: the card's from its tables, the others through the doorbell (%d pool workers, pcie_cap=%d frac=%.2f mappable=%zu)",
+                          tier.pool()->workers(), p.pcie_cap, p.pcie_frac, n_map);
     }
     return out;
 }
@@ -531,28 +537,23 @@ void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, cuda
 void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream) {
     Impl& p = *impl_;
     moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
-    if (p.pcie_cap <= 0 || p.pcie_frac <= 0.f) {
-        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
-        if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,
-                                                            cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
-            ce != cudaSuccess)
-            p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
-    }
-}
-
-void TierExperts::run_pcie(int l, int rows, const void* exq, float* out, cudaStream_t stream) {
-    Impl& p = *impl_;
-    if (p.pcie_cap <= 0 || p.pcie_frac <= 0.f) return;
-    const int pairs = rows * p.k;
-    bk::native_expert_grouped(p.pcie_layout, p.d_plan->ptr, p.d_plan->start, &p.bell_dev->pcie_ng, p.d_plan->dst,
-                              p.d_plan->tok, std::min(pairs, p.pcie_cap), pairs, exq, p.pcie_scr, out, stream);
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(stream, &cs);
+    cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
     if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,
                                                         cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
         ce != cudaSuccess)
-        p.fail(std::string("pcie done event: ") + cudaGetErrorString(ce));
+        p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
+}
+
+void TierExperts::run_pcie(int l, int rows, const void* exq, float* out, cudaStream_t stream) {
+    (void) l;
+    Impl& p = *impl_;
+    if (p.pcie_cap <= 0 || p.pcie_frac <= 0.f) return;
+    moe_pcie_stage(p.bell_dev, p.seq, p.h_plan_dev, p.d_plan, p.d_pcie_src, p.d_pcie_ng, p.pcie_buf, p.pcie_blob_bytes,
+                   p.pcie_stride, p.pcie_cap, stream);
+    const int pairs = rows * p.k;
+    bk::native_expert_grouped(p.pcie_layout, p.d_plan->ptr, p.d_plan->start, p.d_pcie_ng, p.d_plan->dst, p.d_plan->tok,
+                              std::min(pairs, p.pcie_cap), pairs, exq, p.pcie_scr, out, stream);
 }
 
 void TierExperts::issue_copies() {

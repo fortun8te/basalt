@@ -234,6 +234,19 @@ const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
     return pinned(layer, e) ? blob_of(layer, e) : nullptr;
 }
 
+const uint8_t* ExpertTier::device_alias(int layer, int e) const {
+    const uint8_t* hb = pinned_blob(layer, e);
+    if (!hb || layer < 0 || (size_t) layer >= ram_allocations_.size()) return nullptr;
+    if (ram_allocations_[(size_t) layer].allocation_pinned()) return hb;
+    if (!s_.map_ram) return nullptr;
+    void* dp = nullptr;
+    if (cudaHostGetDevicePointer(&dp, (void*) hb, 0) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    return static_cast<const uint8_t*>(dp);
+}
+
 bool ExpertTier::all_on_main() const {
     if (tier_failed_ || n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty() || !bulk_pending_.empty() ||
         ext_zero_pending_)

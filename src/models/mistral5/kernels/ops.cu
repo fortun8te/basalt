@@ -328,7 +328,8 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     __syncthreads();
     const uint32_t m = off_rows;
     if (!m) {
-        if (threadIdx.x == 0) bell->pcie_ng = 0;
+        if (threadIdx.x == 0) bk::doorbell_store_relaxed((uint32_t*) &bell->pcie_ng, 0);
+        __threadfence_system();
         return;
     }
     uint32_t ticket = 0;
@@ -348,6 +349,59 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, 1u | (uint32_t) layer << 8 | (uint32_t) rows << 16);
+}
+
+// Waits for the host doorbell thread to publish the PCIe miss plan (`bell->plan_done == *seq`), copies the plan from
+// mapped host memory into L2-cached device memory with __ldcv, and rebases `d_plan->ptr` to VRAM staging `pcie_buf`.
+__global__ void __launch_bounds__(kRingThreads) moe_pcie_prepare_kernel(MoeBell* bell, const uint32_t* __restrict__ seq,
+                                                                        const PciePlan* __restrict__ h_plan,
+                                                                        PciePlan* __restrict__ d_plan,
+                                                                        unsigned long long* __restrict__ d_src,
+                                                                        int32_t* __restrict__ d_ng, uint8_t* pcie_buf,
+                                                                        size_t stride, int cap) {
+    namespace bk = basalt::kernels;
+    __shared__ uint32_t s_taken;
+    __shared__ int s_ng;
+    if (threadIdx.x == 0) {
+        s_taken = bk::doorbell_spin(&bell->plan_done, *seq, &bell->abort, 8);
+        int ng = 0;
+        if (s_taken) {
+            ng = __ldcv(&bell->pcie_ng);
+            if (ng < 0) ng = 0;
+            if (ng > cap) ng = cap;
+        }
+        s_ng = ng;
+        *d_ng = ng;
+    }
+    __syncthreads();
+    const int ng = s_ng;
+    if (ng <= 0) return;
+    if (threadIdx.x < ng) {
+        d_src[threadIdx.x] = __ldcv(&h_plan->ptr[threadIdx.x]);
+        d_plan->ptr[threadIdx.x] = (unsigned long long) (pcie_buf + (size_t) threadIdx.x * stride);
+    }
+    if (threadIdx.x <= ng) d_plan->start[threadIdx.x] = __ldcv(&h_plan->start[threadIdx.x]);
+    __syncthreads();
+    const int ne = d_plan->start[ng];
+    for (int i = threadIdx.x; i < ne; i += kRingThreads) {
+        d_plan->dst[i] = __ldcv(&h_plan->dst[i]);
+        d_plan->tok[i] = __ldcv(&h_plan->tok[i]);
+    }
+}
+
+// Coalesced 128-bit zero-copy fetch of staged expert blobs from Host VMM / mapped pinned RAM into VRAM staging.
+__global__ void __launch_bounds__(kRingThreads) moe_pcie_fetch_kernel(const unsigned long long* __restrict__ src,
+                                                                      const int32_t* __restrict__ ng,
+                                                                      uint4* __restrict__ dst, long long per_u4,
+                                                                      long long stride_u4) {
+    const int n = *ng;
+    if (n <= 0) return;
+    const long long total = (long long) n * per_u4;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long k = i / per_u4, off = i - k * per_u4;
+        dst[k * stride_u4 + off] = ((const uint4*) src[k])[off];
+    }
 }
 
 // Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's pairs stay.
@@ -436,6 +490,18 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
         throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
     moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq);
     check("moe_ring");
+}
+
+void moe_pcie_stage(MoeBell* bell, const uint32_t* seq, const PciePlan* h_plan, PciePlan* d_plan,
+                    unsigned long long* d_src, int32_t* d_ng, uint8_t* pcie_buf, size_t blob_bytes, size_t stride,
+                    int cap, void* stream) {
+    if (cap <= 0 || blob_bytes == 0 || (blob_bytes & 15u) != 0 || (stride & 15u) != 0) return;
+    const cudaStream_t st = (cudaStream_t) stream;
+    moe_pcie_prepare_kernel<<<1, kRingThreads, 0, st>>>(bell, seq, h_plan, d_plan, d_src, d_ng, pcie_buf, stride, cap);
+    check("moe_pcie_prepare");
+    moe_pcie_fetch_kernel<<<48 * 8, kRingThreads, 0, st>>>(d_src, d_ng, (uint4*) pcie_buf, (long long) (blob_bytes / 16),
+                                                           (long long) (stride / 16));
+    check("moe_pcie_fetch");
 }
 
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,

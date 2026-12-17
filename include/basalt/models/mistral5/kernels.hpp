@@ -60,16 +60,29 @@ void mtp_concat(const float* e, const float* h, const float* we, const float* wh
 struct MoeBell {
     alignas(64) uint32_t ring;
     uint32_t ticket;
-    alignas(64) uint32_t done;
+    alignas(64) uint32_t plan_done;
+    uint32_t done;
     uint32_t abort;
     int32_t pcie_ng;
     uint32_t pcie_mask[8];
 };
 constexpr int kMoePairs = kRows * 16;   ///< a window's (row, slot) pairs at most
+constexpr int kPcieMaxCap = 16;         ///< max off-card experts staged over PCIe per layer
+struct PciePlan {
+    unsigned long long ptr[kPcieMaxCap];
+    int32_t start[kPcieMaxCap + 1];
+    int32_t dst[kMoePairs];
+    int32_t tok[kMoePairs];
+};
 /// When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream);
+/// Waits for `bell->plan_done == *seq`, copies the host-planned PCIe group table into device memory and stages the
+/// zero-copy host-VMM expert blobs into `pcie_buf` on `stream` (in parallel with the CPU pool).
+void moe_pcie_stage(MoeBell* bell, const uint32_t* seq, const PciePlan* h_plan, PciePlan* d_plan,
+                    unsigned long long* d_src, int32_t* d_ng, uint8_t* pcie_buf, size_t blob_bytes, size_t stride,
+                    int cap, void* stream);
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`.
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream);

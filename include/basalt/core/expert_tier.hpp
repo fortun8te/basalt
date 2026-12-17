@@ -132,6 +132,8 @@ struct ExpertTierSpec {
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
     int fetch_scratch = 0;
+    /// Map the RAM expert tier for zero-copy GPU reads over PCIe (`cudaHostRegisterMapped` when not Host VMM).
+    bool map_ram = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -340,6 +342,8 @@ public:
     const uint8_t* host_blob(int layer, int e) const;
     /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
     const uint8_t* pinned_blob(int layer, int e) const;
+    /// Device-accessible pointer to the pinned RAM bytes of (layer, e) when Host VMM or `map_ram` is active, else null.
+    const uint8_t* device_alias(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.

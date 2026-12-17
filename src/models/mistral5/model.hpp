@@ -32,7 +32,9 @@ struct Bf16 {
 };
 /// A block's port on the residual streams: its read logits, its write logits and its retention logits (kStreams each).
 struct Ports {
-    const float *read = nullptr, *write = nullptr, *retain = nullptr;
+    const float* read = nullptr;
+    float *write = nullptr, *retain = nullptr;
+    bool prepared = false;
 };
 
 struct SdsaWeights {

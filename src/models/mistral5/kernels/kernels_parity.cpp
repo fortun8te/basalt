@@ -122,7 +122,8 @@ void test_residual() {
         for (int i = 0; i < W; ++i) ref[(size_t) r * W + i] *= inv * w[i];
     }
     expect(rel_err(host(d_out, ref.size()), ref, 1e-2) < 1e-4, "read_norm");
-    write_streams(d_st, d_up, d_wl, d_rl, mf, R, W, nullptr);
+    prepare_write(d_wl, d_rl, mf);
+    write_streams(d_st, d_up, d_wl, d_rl, R, W, nullptr);
     std::vector<double> rs(st.size());
     for (int r = 0; r < R; ++r)
         for (int s = 0; s < kStreams; ++s)
@@ -131,6 +132,22 @@ void test_residual() {
                 rs[at] = st[at] * (1 - mf * sig(-rl[s])) + 2 * sig(wl[s]) * up[(size_t) r * W + i];
             }
     expect(rel_err(host(d_st, rs.size()), rs, 1e-2) < 1e-5, "write_streams");
+
+    // The short and long grid shapes must use the same prepared coefficients.
+    for (const int rows : {1, 4, 8, 16, 17}) {
+        constexpr int width = 769;
+        auto initial = rnd((size_t) rows * kStreams * width, -2, 2, 81);
+        auto update = rnd((size_t) rows * width, -1, 1, 82);
+        float *batch = dev(initial), *single = dev(initial), *values = dev(update);
+        write_streams(batch, values, d_wl, d_rl, rows, width, nullptr);
+        for (int r = 0; r < rows; ++r)
+            write_streams(single + r * kStreams * width, values + r * width, d_wl, d_rl, 1, width, nullptr);
+        auto a = host(batch, initial.size()), b = host(single, initial.size());
+        expect(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0, "write_streams row independence");
+        cudaFree(batch);
+        cudaFree(single);
+        cudaFree(values);
+    }
 
     // relu2
     auto x = rnd(4096, -30, 30, 7);

@@ -308,7 +308,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
             mx8(w, b.up, w.xf, rows, w.ffh);
             relu2(w.ffh, w.ffh, (int64_t) rows * b.up.rows, g_.clamp, stream_);
             mx8(w, b.down, w.ffh, rows, w.upd);
-            write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+            write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, rows, E, stream_);
             if (sp) stage_timer().mark_end(StageTimer::kMlp, stream_);
             continue;
         }
@@ -322,7 +322,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd);
-        write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
+        write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, rows, E, stream_);
         if (sp) stage_timer().mark_end(b.b.kind == Kind::Gdp ? StageTimer::kGdp : StageTimer::kSdsa, stream_);
         if (b.moe.layer < 0) continue;
         if (sp) stage_timer().mark_start(stream_);
@@ -331,7 +331,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         if (sp) stage_timer().mark_end(StageTimer::kShexp, stream_);
         moe_finish(w, b.moe, rows, true, w.routed);
         add(w.routed, w.upd, w.upd, (int64_t) rows * E, stream_);
-        write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
+        write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, rows, E, stream_);
     }
     if (sp) stage_timer().mark_start(stream_);
     read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_);

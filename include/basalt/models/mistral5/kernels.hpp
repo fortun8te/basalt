@@ -35,8 +35,10 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
 /// out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * w: a block's read of the streams through its norm.
 void read_norm(const float* streams, const float* logit, const float* w, float eps, int rows, int width, float* out,
                void* stream);
-/// streams[r][s] = streams[r][s] * (1 - max_forget sigmoid(-retain[s])) + 2 sigmoid(write[s]) update[r].
-void write_streams(float* streams, const float* update, const float* write, const float* retain, float max_forget,
+/// Transform the loaded logits once into 2 sigmoid(write) and 1 - max_forget sigmoid(-retain).
+void prepare_write(float* write, float* retain, float max_forget);
+/// Apply the prepared coefficients to each row of the residual streams.
+void write_streams(float* streams, const float* update, const float* write, const float* retain,
                    int rows, int width, void* stream);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------

@@ -6,6 +6,7 @@
 #include "models/mistral5/experts.hpp"
 
 #include "basalt/models/mistral5/mxfp8_screen.hpp"
+#include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -400,6 +401,15 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    for (auto& block : blocks_) {
+        for (Ports* port : {&block.attn, &block.ffn}) {
+            if (!port->write || port->prepared) continue;
+            prepare_write(port->write, port->retain, pack_.geo.max_forget);
+            port->prepared = true;
+        }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess)
+        return {model::Status::Error, "mistral5: residual coefficient preparation failed"};
     if (head_screen_) {
         try {
             mxfp8_screen_pack(head_.w, (int) pack_.geo.n_embd, pack_.geo.n_vocab, head_screen_, nullptr);

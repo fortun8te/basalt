@@ -8,6 +8,7 @@
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prof.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -117,8 +118,23 @@ struct TierExperts::Impl {
         for (int r = 0; r < rows; ++r)
             if (quant[r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
         if (nj == 0) return;
+        const bool pr = prof::on();
+        const auto t0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
         tier->pool()->start_split_multi_native(f, jobs.data(), nj);
         tier->pool()->finish_split_multi_native();
+        if (pr) {
+            const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count();
+            auto& c = prof::get();
+            if (layer < learn_layers) {
+                c.cpu_main_ns.fetch_add(ns, std::memory_order_relaxed);
+                c.cpu_main_exp.fetch_add(nj, std::memory_order_relaxed);
+                c.cpu_main_calls.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                c.cpu_mtp_ns.fetch_add(ns, std::memory_order_relaxed);
+                c.cpu_mtp_exp.fetch_add(nj, std::memory_order_relaxed);
+                c.cpu_mtp_calls.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
     }
 
     void serve() {
@@ -195,9 +211,14 @@ struct TierExperts::Impl {
     // The pending window's choices through the tier's lookups and promotions, after the copies the window before carried
     // landed and the tables took them.
     bool learn(cudaStream_t stream, std::string& err) {
+        const bool pr = prof::on();
+        const auto t0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
         tier->settle();
         if (!place(stream, err)) return false;
-        if (log_rows <= 0) return true;
+        if (log_rows <= 0) {
+            if (pr) prof::get().learn_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count(), std::memory_order_relaxed);
+            return true;
+        }
         const int n = log_rows * k;
         tier->begin_token(log_rows);
         int32_t uniq[kMoePairs];
@@ -217,6 +238,7 @@ struct TierExperts::Impl {
             tier->promote(l, lk);
         }
         log_rows = 0;
+        if (pr) prof::get().learn_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count(), std::memory_order_relaxed);
         return true;
     }
 };

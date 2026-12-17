@@ -7,6 +7,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prof.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
@@ -68,6 +69,8 @@ void Session::draft_chain(int n) {
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    const bool pr = prof::on();
+    const auto t0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
     ds_.pending = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
@@ -100,10 +103,13 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
     ds_.pending = n;
+    if (pr) prof::get().mtp_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count(), std::memory_order_relaxed);
     return {};
 }
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+    const bool pr = prof::on();
+    const auto t0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
@@ -116,6 +122,10 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         conf[i] = std::exp(ds_.lp_h[(size_t) i * bk::kLogprobStride]);
     }
     ds_.pending = 0;
+    if (pr) {
+        prof::get().mtp_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count(), std::memory_order_relaxed);
+        prof::get().mtp_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     return {};
 }
 

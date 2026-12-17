@@ -7,6 +7,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prof.hpp"
 
 #include <algorithm>
 
@@ -20,7 +21,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     stale_ = true;   // until the window is in
+    const bool pr = prof::on();
+    const auto ts0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
+    const auto tb0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
+    if (pr) prof::get().settle_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(tb0 - ts0).count(), std::memory_order_relaxed);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
         const int n = std::min(kRows, r.n_tokens - t0);
@@ -42,6 +47,11 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             return {model::Status::Error, "mistral5: copying the logits failed"};
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
+    if (pr) {
+        prof::get().body_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - tb0).count(), std::memory_order_relaxed);
+        prof::get().rows.fetch_add(r.n_tokens, std::memory_order_relaxed);
+        prof::maybe_report();
+    }
     stale_ = false;
     return {};
 }

@@ -327,7 +327,10 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     }
     __syncthreads();
     const uint32_t m = off_rows;
-    if (!m) return;
+    if (!m) {
+        if (threadIdx.x == 0) bell->pcie_ng = 0;
+        return;
+    }
     uint32_t ticket = 0;
     if (threadIdx.x == 0) {
         ticket = *seq + 1;

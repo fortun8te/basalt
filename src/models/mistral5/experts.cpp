@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -36,7 +37,6 @@ struct PciePlan {
     int32_t start[kPcieMaxCap + 1];
     int32_t dst[kMoePairs];
     int32_t tok[kMoePairs];
-    int32_t ng;
 };
 
 float env_pcie_frac() {
@@ -65,10 +65,8 @@ struct TierExperts::Impl {
     size_t pcie_blob_bytes = 0;
     int pcie_cap = 0;
     float pcie_frac = 0.45f;
-    std::atomic<const void*> main_exq{nullptr};
-    std::atomic<float*> main_rows{nullptr};
-    std::atomic<const void*> mtp_exq{nullptr};
-    std::atomic<float*> mtp_rows{nullptr};
+    std::string dump_prof_path;
+    std::vector<uint64_t> prof_counts;
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;
     unsigned long long* h_tab = nullptr;
@@ -112,12 +110,32 @@ struct TierExperts::Impl {
             }
             server.join();
         }
+        if (!dump_prof_path.empty() && !prof_counts.empty()) {
+            const uint32_t nl = (uint32_t) n_layers, ne = (uint32_t) n_expert;
+            const uint32_t total = nl * ne;
+            std::vector<std::pair<uint64_t, uint32_t>> order;
+            order.reserve(total);
+            for (uint32_t i = 0; i < total; ++i) order.push_back({prof_counts[i], i});
+            std::stable_sort(order.begin(), order.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            if (FILE* fp = std::fopen(dump_prof_path.c_str(), "wb")) {
+                const uint32_t hdr[5] = {1u, nl, ne, total, total};
+                std::fwrite(hdr, sizeof(uint32_t), 5, fp);
+                std::vector<uint16_t> pairs((size_t) total * 2);
+                for (uint32_t i = 0; i < total; ++i) {
+                    pairs[(size_t) i * 2] = (uint16_t) (order[i].second / ne);
+                    pairs[(size_t) i * 2 + 1] = (uint16_t) (order[i].second % ne);
+                }
+                std::fwrite(pairs.data(), sizeof(uint16_t), pairs.size(), fp);
+                std::fclose(fp);
+                basalt::log::info("basalt mistral5", "wrote expert profile %s (%ux%u)", dump_prof_path.c_str(), nl, ne);
+            }
+        }
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
         if (pcie_stream) cudaStreamDestroy(pcie_stream);
         if (pcie_buf) cudaFree(pcie_buf);
         if (pcie_scr) cudaFree(pcie_scr);
-        if (d_plan) cudaFree(d_plan);
         if (h_plan) cudaFreeHost(h_plan);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
@@ -162,14 +180,13 @@ struct TierExperts::Impl {
             Miss& m = misses[idx];
             if (m.cnt < kRows) m.pairs[m.cnt++] = p;
         }
-        if (nm == 0) return;
+        if (nm == 0) {
+            bell->pcie_ng = 0;
+            return;
+        }
 
-        const void* exq = layer < learn_layers ? main_exq.load(std::memory_order_acquire)
-                                               : mtp_exq.load(std::memory_order_acquire);
-        float* ex_rows = layer < learn_layers ? main_rows.load(std::memory_order_acquire)
-                                              : mtp_rows.load(std::memory_order_acquire);
         int n_pcie = 0;
-        if (pcie_cap > 0 && pcie_frac > 0.f && exq && ex_rows) {
+        if (pcie_cap > 0 && pcie_frac > 0.f) {
             int want = pcie_frac >= 0.99f ? nm : (int) std::lround((double) nm * (double) pcie_frac);
             if (want == 0 && pcie_frac >= 0.35f && nm >= 2) want = 1;
             n_pcie = std::min(want, std::min(nm, pcie_cap));
@@ -199,13 +216,10 @@ struct TierExperts::Impl {
                 }
             }
             h_plan->start[n_pcie] = ne;
-            h_plan->ng = n_pcie;
-            cudaMemcpyAsync(d_plan, h_plan, sizeof(PciePlan), cudaMemcpyHostToDevice, pcie_stream);
-            bk::native_expert_grouped(pcie_layout, d_plan->ptr, d_plan->start, &d_plan->ng, d_plan->dst, d_plan->tok,
-                                      n_pcie, ne, exq, pcie_scr, ex_rows, pcie_stream);
             (void) cudaStreamQuery(pcie_stream);
             if (pr) prof::get().pcie_exp.fetch_add(n_pcie, std::memory_order_relaxed);
         }
+        bell->pcie_ng = n_pcie;
 
         const int n_cpu_miss = nm - n_pcie;
         if (n_cpu_miss > 0) {
@@ -237,7 +251,7 @@ struct TierExperts::Impl {
 
         if (n_pcie > 0) {
             if (const cudaError_t ce = cudaStreamSynchronize(pcie_stream); ce != cudaSuccess)
-                fail(std::string("pcie expert sync: ") + cudaGetErrorString(ce));
+                fail(std::string("pcie dma sync: ") + cudaGetErrorString(ce));
         }
 
         if (pr) {
@@ -347,7 +361,8 @@ struct TierExperts::Impl {
                 int nu = 0;
                 for (int i = 0; i < n; ++i) {
                     const int32_t e = ids[i];
-                    if (e < 0) continue;
+                    if (e < 0 || e >= n_expert) continue;
+                    if (!prof_counts.empty()) ++prof_counts[(size_t) l * n_expert + (size_t) e];
                     bool seen = false;
                     for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
                     if (!seen) uniq[nu++] = e;
@@ -365,7 +380,8 @@ struct TierExperts::Impl {
             int nu = 0;
             for (int i = 0; i < nm; ++i) {
                 const int32_t e = ids[i];
-                if (e < 0) continue;
+                if (e < 0 || e >= n_expert) continue;
+                if (!prof_counts.empty()) ++prof_counts[(size_t) l * n_expert + (size_t) e];
                 bool seen = false;
                 for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
                 if (!seen) uniq[nu++] = e;
@@ -402,13 +418,18 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.k = g.n_used;
     p.width = g.n_latent;
     p.pcie_frac = env_pcie_frac();
+    if (const char* dp = std::getenv("MISTRAL5_DUMP_PROF"); dp && dp[0]) {
+        p.dump_prof_path = dp;
+        p.prof_counts.assign((size_t) n_layers * (size_t) g.n_expert, 0);
+    }
     p.pcie_layout = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(p.pcie_layout, g.clamp);
     p.pcie_blob_bytes = p.pcie_layout.bytes;
     p.pcie_stride = (p.pcie_blob_bytes + 255) & ~size_t(255);
+    const unsigned pcie_mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (p.pcie_frac > 0.f && cudaStreamCreateWithFlags(&p.pcie_stream, cudaStreamNonBlocking) == cudaSuccess &&
-        cudaHostAlloc((void**) &p.h_plan, sizeof(PciePlan), cudaHostAllocDefault) == cudaSuccess &&
-        cudaMalloc(&p.d_plan, sizeof(PciePlan)) == cudaSuccess &&
+        cudaHostAlloc((void**) &p.h_plan, sizeof(PciePlan), pcie_mapped) == cudaSuccess &&
+        cudaHostGetDevicePointer((void**) &p.d_plan, p.h_plan, 0) == cudaSuccess &&
         cudaMalloc(&p.pcie_scr, bk::native_expert_scratch_bytes(p.pcie_layout, kMoePairs)) == cudaSuccess) {
         for (int cap : {kPcieMaxCap, 8, 4}) {
             if (cudaMalloc(&p.pcie_buf, (size_t) cap * p.pcie_stride) == cudaSuccess) {
@@ -510,12 +531,28 @@ void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, cuda
 void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream) {
     Impl& p = *impl_;
     moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
+    if (p.pcie_cap <= 0 || p.pcie_frac <= 0.f) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
+        if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,
+                                                            cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
+            ce != cudaSuccess)
+            p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
+    }
+}
+
+void TierExperts::run_pcie(int l, int rows, const void* exq, float* out, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (p.pcie_cap <= 0 || p.pcie_frac <= 0.f) return;
+    const int pairs = rows * p.k;
+    bk::native_expert_grouped(p.pcie_layout, p.d_plan->ptr, p.d_plan->start, &p.bell_dev->pcie_ng, p.d_plan->dst,
+                              p.d_plan->tok, std::min(pairs, p.pcie_cap), pairs, exq, p.pcie_scr, out, stream);
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
+    cudaStreamIsCapturing(stream, &cs);
     if (const cudaError_t ce = cudaEventRecordWithFlags(p.done_ev[(size_t) l], stream,
                                                         cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
         ce != cudaSuccess)
-        p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
+        p.fail(std::string("pcie done event: ") + cudaGetErrorString(ce));
 }
 
 void TierExperts::issue_copies() {
@@ -545,14 +582,6 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     if (!p.off) return true;
     if (failed(err)) return false;
     return p.learn(stream, err);
-}
-
-void TierExperts::bind_work(const void* main_exq, float* main_rows, const void* mtp_exq, float* mtp_rows) {
-    Impl& p = *impl_;
-    p.main_exq.store(main_exq, std::memory_order_release);
-    p.main_rows.store(main_rows, std::memory_order_release);
-    p.mtp_exq.store(mtp_exq, std::memory_order_release);
-    p.mtp_rows.store(mtp_rows, std::memory_order_release);
 }
 
 bool TierExperts::failed(std::string& err) const {

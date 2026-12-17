@@ -50,6 +50,8 @@ public:
     void ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
     /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the layer's event.
     void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
+    /// Right after merge on `stream`: run the PCIe-staged experts of layer l on the card into `out`.
+    void run_pcie(int l, int rows, const void* exq, float* out, cudaStream_t stream);
     /// Once the window is launched: each main layer's queued copies go out behind its event.
     void issue_copies();
     /// Once the draft chain is launched: the MTP layer's queued copies go out behind its event.
@@ -58,8 +60,6 @@ public:
     void end_window(int rows, cudaStream_t stream);
     /// Before a prompt: every queued copy lands and the tables follow (the prompt reads the places as they are).
     bool prompt_begin(cudaStream_t stream, std::string& err);
-    /// Bind the active session's quantized activation and output buffers so off-card experts can split over PCIe.
-    void bind_work(const void* main_exq, float* main_rows, const void* mtp_exq, float* mtp_rows);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

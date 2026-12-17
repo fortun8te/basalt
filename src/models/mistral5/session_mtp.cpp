@@ -12,9 +12,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+
+namespace {
+int draft_vocab_of(int n_vocab) {
+    const char* s = std::getenv("MISTRAL5_DRAFT_VOCAB");
+    if (!s || !s[0]) return n_vocab;
+    const int v = std::atoi(s);
+    if (v < 1024 || v >= n_vocab) return n_vocab;
+    return (v / 16) * 16;
+}
+}  // namespace
 
 // The MTP caches of positions pos0 .. pos0 + rows: row i reads the embedding of next[i] and the final state h[i].
 bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err) {
@@ -62,9 +73,11 @@ void Session::draft_chain(int n, int64_t keys) {
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
-        mx8(w, m_.head(), w.hn, 1, ds_.logits);
-        bk::sample_tokens(ds_.logits, 1, g_.n_vocab, nullptr, 0, greedy, ds_.io + kMaxDrafts + 1 + j, stream_);
-        bk::row_logprobs(ds_.logits, 1, g_.n_vocab, ds_.io + kMaxDrafts + 1 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride,
+        const int dv = draft_vocab_of(g_.n_vocab);
+        bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
+        bk::native_mxfp8_mmvq(m_.head().w, w.xq, ds_.logits, E, dv, 1, stream_);
+        bk::sample_tokens(ds_.logits, 1, dv, nullptr, 0, greedy, ds_.io + kMaxDrafts + 1 + j, stream_);
+        bk::row_logprobs(ds_.logits, 1, dv, ds_.io + kMaxDrafts + 1 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride,
                          ds_.lp_scr, stream_);
     }
 }

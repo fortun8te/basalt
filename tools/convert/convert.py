@@ -902,6 +902,16 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch in ("nemochonk", "mistral5"):
+        if not a.dry_run:
+            ap.error("Nano GGUF is inspection-only (--dry-run); use --checkpoint for a runnable pack")
+        import checkpoint_mistral5 as M5
+        from gguf_reader import GGUFFile
+        try:
+            print(json.dumps(M5.inspect_gguf([GGUFFile(path) for path in source_paths(a.gguf)]), indent=2))
+        except (ValueError, S.ConvertError) as e:
+            die(str(e))
+        return
     if src_arch in ("inkling2_loop", "inkling2"):
         if a.dry_run:
             ap.error("--dry-run is not supported for inkling2 GGUF conversions")

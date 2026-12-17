@@ -32,3 +32,16 @@ class NanoTest(unittest.TestCase):
         del ck.t[key]
         with self.assertRaisesRegex(M.S.ConvertError, "missing tensor"):
             M.Experts(ck, g)
+
+    def test_mixed_gguf(self):
+        from gguf_reader import TensorInfo
+        a = TensorInfo("up", [32, 1], 39, "MXFP4", 0)
+        b = TensorInfo("down", [256, 1], 12, "Q4_K", 32)
+        shard = SimpleNamespace(metadata={"general.architecture": "nemochonk"}, path=Path(__file__),
+                                data_start=0, tensors=[a, b])
+        report = M.inspect_gguf([shard])
+        self.assertEqual(report["formats"], {"MXFP4": 1, "Q4_K": 1})
+        self.assertTrue(report["inspection_only"])
+        shard.tensors.append(a)
+        with self.assertRaises(M.S.ConvertError):
+            M.inspect_gguf([shard])

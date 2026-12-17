@@ -671,3 +671,29 @@ def build(a, Job, fingerprint, die) -> None:
             partial.unlink(missing_ok=True)
     S.publish_pack(partial, out, a.force)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
+def inspect_gguf(shards):
+    """Inventory a candidate's mixed formats without interpreting unknown blocks as MXFP4."""
+    seen, splits, formats, tensors = set(), set(), {}, []
+    arch = shards[0].metadata.get("general.architecture")
+    if arch not in ("nemochonk", "mistral5"):
+        raise S.ConvertError("not a Nano GGUF")
+    for shard in shards:
+        meta = shard.metadata
+        if meta.get("general.architecture", arch) != arch or meta.get("split.count", 1) != len(shards):
+            raise S.ConvertError(f"{shard.path}: inconsistent architecture or shard count")
+        splits.add(meta.get("split.no", 0))
+        end = shard.path.stat().st_size
+        prev = 0
+        for t in sorted(shard.tensors, key=lambda x: x.offset):
+            n = t.expected_bytes()
+            if t.name in seen or t.offset < prev or shard.data_start + t.offset + (n or 1) > end:
+                raise S.ConvertError(f"{shard.path}: duplicate, overlapping or truncated tensor {t.name}")
+            seen.add(t.name)
+            prev = t.offset + (n or 1)
+            formats[t.type_name] = formats.get(t.type_name, 0) + 1
+            tensors.append(dict(name=t.name, shape=t.shape, type_id=t.type_id, quant=t.type_name, bytes=n))
+    if splits != set(range(len(shards))) or not tensors:
+        raise S.ConvertError("empty or incomplete Nano GGUF shard set")
+    return dict(architecture=arch, inspection_only=True, formats=formats, tensors=tensors)

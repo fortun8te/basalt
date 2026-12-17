@@ -94,3 +94,19 @@ tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+
+## Inspecting a GGUF candidate
+
+Run `python tools/convert/convert.py --gguf candidate.gguf --out unused.basalt --dry-run` for a
+`nemochonk` or `mistral5` GGUF. The JSON inventory preserves each tensor's shape, type id and
+quantization, including mixed expert types. A null byte count means the reader lacks block geometry
+for that tensor. This reads headers only and writes no pack. Use the consolidated checkpoint for
+inference until the candidate's tensor mapping and kernels pass reference comparisons.
+
+## Measuring client load
+
+With the server running, use `python tools/mistral5_probe.py --model MODEL --label REVISION --clients 1 2 4 8`
+on the GPU host. Set `--words` to a list of filler lengths and use returned prompt counts for comparisons.
+Client counts include queueing. The probe separates the first reasoning or text chunk from the first
+visible answer, verifies a seeded retrieval task and estimates GPU-only tokens per joule from sampled
+board power. Discard runs with competing GPU work. Retrieval alone does not establish model parity.

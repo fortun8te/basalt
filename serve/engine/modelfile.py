@@ -117,7 +117,10 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     if vision and dialect_for(cfg["arch"]).in_engine_vision:
         if vision != "dynamic":
             raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        if "vision/mmproj" not in mf.sections:
+        # Nano stores its Pixtral tensors inside the main GGUF section.
+        embedded = (cfg["arch"] == "mistral5" and meta["gguf_kv"].get("mistral5.vision.block_count", 0) > 0
+                    and {"v.patch_embd", "v.merger", "v.adapter_in", "v.adapter_out"} <= (meta.get("tensors") or {}).keys())
+        if not embedded and "vision/mmproj" not in mf.sections:
             raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True, "engine_bin": cfg["engine_bin"]}

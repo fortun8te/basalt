@@ -48,6 +48,18 @@ class Tmp(unittest.TestCase):
 
 
 class Derivation(Tmp):
+    def test_nano_embedded_vision(self):
+        kv = {"general.architecture": "mistral5", "mistral5.vision.block_count": 30}
+        tensors = {name: {} for name in ("v.patch_embd", "v.merger", "v.adapter_in", "v.adapter_out")}
+        def load():
+            path = self.build(meta={"gguf_kv": kv, "tensors": tensors})
+            return modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertIn("--vision", load()["args"])
+        del tensors["v.merger"]
+        with self.assertRaisesRegex(ValueError, "no vision projector"):
+            load()
+
+
     def test_a_qwen4_tokenizer_without_the_protocol_key_is_qwen4s_chat(self):
         """A Qwen4 pack converted before the protocol key existed renders with Qwen4's encoder, not the bundled Qwen3.5
         template, whose thinking-off prompt lets the model write its reasoning into the answer."""

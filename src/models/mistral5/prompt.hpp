@@ -31,6 +31,7 @@ class PromptPath {
 public:
     static constexpr int kMaxChunk = 8192;
     static constexpr int kMinChunk = 512;
+    int chunk_limit() const { return chunk_limit_; }
 
     PromptPath(Mistral5Model& m, Session& s);
     ~PromptPath();
@@ -71,6 +72,7 @@ private:
     std::set<std::pair<int, int64_t>> loaded_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
+    int chunk_limit_ = kMaxChunk;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;

@@ -39,6 +39,11 @@ PromptPath::~PromptPath() {
 }
 
 bool PromptPath::init(std::string& err) {
+    // Reserve room for two layers of off-card experts alongside the chunk workspace.
+    size_t available = 0, capacity = 0;
+    if (cudaMemGetInfo(&available, &capacity) == cudaSuccess && capacity <= (17ULL << 30))
+        chunk_limit_ = 1024;
+
     if (cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
@@ -111,7 +116,7 @@ void PromptPath::free_all() {
 
 bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    const int want = std::min(kMaxChunk, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
+    const int want = std::min(chunk_limit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;

@@ -62,6 +62,7 @@ struct MoeBell {
     uint32_t ticket;
     alignas(64) uint32_t done;
     uint32_t abort;
+    uint32_t pcie_mask[8];
 };
 constexpr int kMoePairs = kRows * 16;   ///< a window's (row, slot) pairs at most
 /// When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the

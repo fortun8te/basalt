@@ -393,11 +393,19 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
-        for (int t = 0; t < nt; ++t)
+        const float inv_c = 1.0f / c;
+        for (int t = 0; t < nt; ++t) {
+            float* row = ff[t];
             for (int r = r0; r < r1; ++r) {
-                const float v = std::max(c * std::tanh(ff[t][r] / c), 0.f);
-                ff[t][r] = v * v;
+                const float x = row[r];
+                if (x <= 0.f) {
+                    row[r] = 0.f;
+                } else {
+                    const float v = c * std::tanh(x * inv_c);
+                    row[r] = v * v;
+                }
             }
+        }
         return;
     }
     if (exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type)) {

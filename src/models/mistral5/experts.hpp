@@ -58,6 +58,8 @@ public:
     void end_window(int rows, cudaStream_t stream);
     /// Before a prompt: every queued copy lands and the tables follow (the prompt reads the places as they are).
     bool prompt_begin(cudaStream_t stream, std::string& err);
+    /// Bind the active session's quantized activation and output buffers so off-card experts can split over PCIe.
+    void bind_work(const void* main_exq, float* main_rows, const void* mtp_exq, float* mtp_rows);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

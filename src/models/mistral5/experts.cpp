@@ -3,6 +3,7 @@
 
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -13,24 +14,61 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 namespace basalt::models::mistral5 {
+namespace bk = basalt::kernels;
 namespace cpu = kernels::cpu;
 
 namespace {
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
+constexpr int kPcieMaxCap = 16;
+
+struct PciePlan {
+    unsigned long long ptr[kPcieMaxCap];
+    int32_t start[kPcieMaxCap + 1];
+    int32_t dst[kMoePairs];
+    int32_t tok[kMoePairs];
+    int32_t ng;
+};
+
+float env_pcie_frac() {
+    const char* s = std::getenv("MISTRAL5_PCIE_FRAC");
+    if (!s || !s[0]) return 0.45f;
+    char* end = nullptr;
+    const float v = std::strtof(s, &end);
+    if (end == s || !std::isfinite(v)) return 0.45f;
+    return std::clamp(v, 0.0f, 1.0f);
+}
 }  // namespace
 
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
+    int device = 0;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     bool off = false;
+    // PCIe 5.0 off-card split: copies heavy multi-row misses to VRAM staging and runs native_expert_grouped in parallel with CPU
+    cudaStream_t pcie_stream = nullptr;
+    uint8_t* pcie_buf = nullptr;
+    void* pcie_scr = nullptr;
+    PciePlan* h_plan = nullptr;
+    PciePlan* d_plan = nullptr;
+    bk::NativeExpertLayout pcie_layout{};
+    size_t pcie_stride = 0;
+    size_t pcie_blob_bytes = 0;
+    int pcie_cap = 0;
+    float pcie_frac = 0.45f;
+    std::atomic<const void*> main_exq{nullptr};
+    std::atomic<float*> main_rows{nullptr};
+    std::atomic<const void*> mtp_exq{nullptr};
+    std::atomic<float*> mtp_rows{nullptr};
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;
     unsigned long long* h_tab = nullptr;
@@ -76,6 +114,11 @@ struct TierExperts::Impl {
         }
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
+        if (pcie_stream) cudaStreamDestroy(pcie_stream);
+        if (pcie_buf) cudaFree(pcie_buf);
+        if (pcie_scr) cudaFree(pcie_scr);
+        if (d_plan) cudaFree(d_plan);
+        if (h_plan) cudaFreeHost(h_plan);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
         if (d_log) cudaFree(d_log);
@@ -93,52 +136,127 @@ struct TierExperts::Impl {
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
-    // On the doorbell's thread: the pool computes the layer's pairs off the card, each expert's rows in jobs of up to
-    // cpu::MAXT, into the mapped rows of their pairs.
+    // On the doorbell's thread: split the layer's off-card misses between PCIe DMA + GPU (heaviest multi-row experts)
+    // and the CPU pool (remaining single-row experts), running both concurrently while the main stream runs the mixer.
     void run(int layer, int rows) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
+        std::memset(bell->pcie_mask, 0, sizeof(bell->pcie_mask));
         std::fill(job_of.begin(), job_of.end(), -1);
-        bool quant[kRows] = {};
-        int nj = 0;
+        struct Miss {
+            int e;
+            int cnt;
+            int pairs[kRows];
+        };
+        Miss misses[kMoePairs];
+        int nm = 0;
         for (int p = 0; p < n; ++p) {
-            const int e = ids_m[p], r = p / k;
+            const int e = ids_m[p];
             if (e < 0 || e >= n_expert || on_card[base + e]) continue;
-            int& j = job_of[(size_t) e];
-            if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
-                j = nj++;
-                jobs[(size_t) j] = cpu::ExpertJobMulti{};
-                jobs[(size_t) j].blob = blob[base + e];
+            int& idx = job_of[(size_t) e];
+            if (idx < 0) {
+                idx = nm++;
+                misses[idx].e = e;
+                misses[idx].cnt = 0;
             }
-            cpu::ExpertJobMulti& job = jobs[(size_t) j];
-            job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
-            job.out[job.nt++] = out_m + (size_t) p * width;
-            quant[r] = true;
+            Miss& m = misses[idx];
+            if (m.cnt < kRows) m.pairs[m.cnt++] = p;
         }
-        const cpu::NativeFmt& f = tier->fmt(layer);
-        for (int r = 0; r < rows; ++r)
-            if (quant[r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
-        if (nj == 0) return;
+        if (nm == 0) return;
+
+        const void* exq = layer < learn_layers ? main_exq.load(std::memory_order_acquire)
+                                               : mtp_exq.load(std::memory_order_acquire);
+        float* ex_rows = layer < learn_layers ? main_rows.load(std::memory_order_acquire)
+                                              : mtp_rows.load(std::memory_order_acquire);
+        int n_pcie = 0;
+        if (pcie_cap > 0 && pcie_frac > 0.f && exq && ex_rows) {
+            int want = pcie_frac >= 0.99f ? nm : (int) std::lround((double) nm * (double) pcie_frac);
+            if (want == 0 && pcie_frac >= 0.35f && nm >= 2) want = 1;
+            n_pcie = std::min(want, std::min(nm, pcie_cap));
+        }
+        if (n_pcie > 0 && n_pcie < nm) {
+            std::nth_element(misses, misses + n_pcie, misses + nm,
+                             [](const Miss& a, const Miss& b) { return a.cnt > b.cnt; });
+        }
+
         const bool pr = prof::on();
         const auto t0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
-        tier->pool()->start_split_multi_native(f, jobs.data(), nj);
-        tier->pool()->finish_split_multi_native();
+
+        if (n_pcie > 0) {
+            int ne = 0;
+            for (int g = 0; g < n_pcie; ++g) {
+                const Miss& m = misses[g];
+                uint8_t* dst = pcie_buf + (size_t) g * pcie_stride;
+                cudaMemcpyAsync(dst, blob[base + m.e], pcie_blob_bytes, cudaMemcpyHostToDevice, pcie_stream);
+                h_plan->ptr[g] = (unsigned long long) dst;
+                h_plan->start[g] = ne;
+                for (int i = 0; i < m.cnt; ++i) {
+                    const int p = m.pairs[i];
+                    h_plan->dst[ne] = p;
+                    h_plan->tok[ne] = p / k;
+                    bell->pcie_mask[p >> 5] |= 1u << (p & 31);
+                    ++ne;
+                }
+            }
+            h_plan->start[n_pcie] = ne;
+            h_plan->ng = n_pcie;
+            cudaMemcpyAsync(d_plan, h_plan, sizeof(PciePlan), cudaMemcpyHostToDevice, pcie_stream);
+            bk::native_expert_grouped(pcie_layout, d_plan->ptr, d_plan->start, &d_plan->ng, d_plan->dst, d_plan->tok,
+                                      n_pcie, ne, exq, pcie_scr, ex_rows, pcie_stream);
+            (void) cudaStreamQuery(pcie_stream);
+            if (pr) prof::get().pcie_exp.fetch_add(n_pcie, std::memory_order_relaxed);
+        }
+
+        const int n_cpu_miss = nm - n_pcie;
+        if (n_cpu_miss > 0) {
+            bool quant[kRows] = {};
+            int nj = 0;
+            for (int g = n_pcie; g < nm; ++g) {
+                const Miss& m = misses[g];
+                const uint8_t* hb = blob[base + m.e];
+                for (int i = 0; i < m.cnt; ++i) {
+                    if (i % cpu::MAXT == 0) {
+                        jobs[(size_t) nj] = cpu::ExpertJobMulti{};
+                        jobs[(size_t) nj].blob = hb;
+                        ++nj;
+                    }
+                    const int p = m.pairs[i];
+                    const int r = p / k;
+                    cpu::ExpertJobMulti& job = jobs[(size_t) (nj - 1)];
+                    job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+                    job.out[job.nt++] = out_m + (size_t) p * width;
+                    quant[r] = true;
+                }
+            }
+            const cpu::NativeFmt& f = tier->fmt(layer);
+            for (int r = 0; r < rows; ++r)
+                if (quant[r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+            tier->pool()->start_split_multi_native(f, jobs.data(), nj);
+            tier->pool()->finish_split_multi_native();
+        }
+
+        if (n_pcie > 0) {
+            if (const cudaError_t ce = cudaStreamSynchronize(pcie_stream); ce != cudaSuccess)
+                fail(std::string("pcie expert sync: ") + cudaGetErrorString(ce));
+        }
+
         if (pr) {
             const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count();
             auto& c = prof::get();
             if (layer < learn_layers) {
                 c.cpu_main_ns.fetch_add(ns, std::memory_order_relaxed);
-                c.cpu_main_exp.fetch_add(nj, std::memory_order_relaxed);
+                c.cpu_main_exp.fetch_add(n_cpu_miss, std::memory_order_relaxed);
                 c.cpu_main_calls.fetch_add(1, std::memory_order_relaxed);
             } else {
                 c.cpu_mtp_ns.fetch_add(ns, std::memory_order_relaxed);
-                c.cpu_mtp_exp.fetch_add(nj, std::memory_order_relaxed);
+                c.cpu_mtp_exp.fetch_add(n_cpu_miss, std::memory_order_relaxed);
                 c.cpu_mtp_calls.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
 
     void serve() {
+        cudaSetDevice(device);
         std::atomic_ref<uint32_t> ring(bell->ring), ticket(bell->ticket), fin(bell->done);
         auto busy = std::chrono::steady_clock::now();
         uint32_t seen = wakes.load(std::memory_order_relaxed), spins = 0;
@@ -278,10 +396,30 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
+    p.device = m.device();
     p.n_layers = n_layers;
     p.n_expert = g.n_expert;
     p.k = g.n_used;
     p.width = g.n_latent;
+    p.pcie_frac = env_pcie_frac();
+    p.pcie_layout = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
+    bk::native_expert_gateless(p.pcie_layout, g.clamp);
+    p.pcie_blob_bytes = p.pcie_layout.bytes;
+    p.pcie_stride = (p.pcie_blob_bytes + 255) & ~size_t(255);
+    if (p.pcie_frac > 0.f && cudaStreamCreateWithFlags(&p.pcie_stream, cudaStreamNonBlocking) == cudaSuccess &&
+        cudaHostAlloc((void**) &p.h_plan, sizeof(PciePlan), cudaHostAllocDefault) == cudaSuccess &&
+        cudaMalloc(&p.d_plan, sizeof(PciePlan)) == cudaSuccess &&
+        cudaMalloc(&p.pcie_scr, bk::native_expert_scratch_bytes(p.pcie_layout, kMoePairs)) == cudaSuccess) {
+        for (int cap : {kPcieMaxCap, 8, 4}) {
+            if (cudaMalloc(&p.pcie_buf, (size_t) cap * p.pcie_stride) == cudaSuccess) {
+                p.pcie_cap = cap;
+                break;
+            }
+            cudaGetLastError();
+        }
+    } else {
+        cudaGetLastError();
+    }
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
     p.blob.assign(tab_n, nullptr);
@@ -323,8 +461,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.learn_layers = g.n_moe;
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
-        basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
-                          tier.pool()->workers());
+        basalt::log::info("basalt mistral5",
+                          "experts: the card's from its tables, the others through the doorbell (%d pool workers, pcie_cap=%d frac=%.2f)",
+                          tier.pool()->workers(), p.pcie_cap, p.pcie_frac);
     }
     return out;
 }
@@ -406,6 +545,14 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     if (!p.off) return true;
     if (failed(err)) return false;
     return p.learn(stream, err);
+}
+
+void TierExperts::bind_work(const void* main_exq, float* main_rows, const void* mtp_exq, float* mtp_rows) {
+    Impl& p = *impl_;
+    p.main_exq.store(main_exq, std::memory_order_release);
+    p.main_rows.store(main_rows, std::memory_order_release);
+    p.mtp_exq.store(mtp_exq, std::memory_order_release);
+    p.mtp_rows.store(mtp_rows, std::memory_order_release);
 }
 
 bool TierExperts::failed(std::string& err) const {

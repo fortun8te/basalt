@@ -148,6 +148,7 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
+    if (m_.experts()) m_.experts()->bind_work(nullptr, nullptr, nullptr, nullptr);
     delete prompt_;
     m_.set_prompt(nullptr);
     for (cudaEvent_t& e : stage_ev_)
@@ -233,6 +234,7 @@ bool Session::init(std::string& err) {
     prompt_ = new PromptPath(m_, *this);
     if (!prompt_->init(err)) return false;
     m_.set_prompt(prompt_);
+    if (m_.experts()) m_.experts()->bind_work(w_.exq, w_.ex_rows, m_.mtp() ? ds_.w.exq : nullptr, m_.mtp() ? ds_.w.ex_rows : nullptr);
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";
         return false;

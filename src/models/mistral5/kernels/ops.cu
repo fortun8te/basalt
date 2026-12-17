@@ -359,6 +359,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     if (threadIdx.x == 0) taken = bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
     __syncthreads();
     if (!taken) return;
+    if ((__ldcv(&bell->pcie_mask[p >> 5]) >> (p & 31)) & 1u) return;
     float* o = out + (size_t) p * width;
     for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(host_rows + (size_t) p * width + c);
 }

@@ -1,6 +1,6 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/sdsa.cu
-  src/models/mistral5/kernels/vision.cu)
+  src/models/mistral5/kernels/vision.cu src/models/mistral5/kernels/mxfp8_screen.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(mistral5_kernels PUBLIC ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma

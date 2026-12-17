@@ -80,9 +80,10 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream);
 /// Waits for `bell->plan_done == *seq`, copies the host-planned PCIe group table into device memory and stages the
 /// zero-copy host-VMM expert blobs into `pcie_buf` on `stream` (in parallel with the CPU pool).
+/// `direct_mode`: 0 = stage all into `pcie_buf`, 1 = direct Host VMM for 1-row experts & stage multi-row, 2 = all direct.
 void moe_pcie_stage(MoeBell* bell, const uint32_t* seq, const PciePlan* h_plan, PciePlan* d_plan,
                     unsigned long long* d_src, int32_t* d_ng, uint8_t* pcie_buf, size_t blob_bytes, size_t stride,
-                    int cap, void* stream);
+                    int cap, int direct_mode, void* stream);
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`.
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream);

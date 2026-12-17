@@ -4,8 +4,10 @@
 
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/models/mistral5/mxfp8_screen.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prof.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -73,12 +75,18 @@ void Session::draft_chain(int n, int64_t keys) {
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
-        const int dv = draft_vocab_of(g_.n_vocab);
         bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
-        bk::native_mxfp8_mmvq(m_.head().w, w.xq, ds_.logits, E, dv, 1, stream_);
-        bk::sample_tokens(ds_.logits, 1, dv, nullptr, 0, greedy, ds_.io + kMaxDrafts + 1 + j, stream_);
-        bk::row_logprobs(ds_.logits, 1, dv, ds_.io + kMaxDrafts + 1 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride,
-                         ds_.lp_scr, stream_);
+        if (m_.head_screen()) {
+            bk::PdlScope pdl(true, true);
+            mxfp8_screen_top1(m_.head_screen(), m_.head().w, w.xq, E, g_.n_vocab, ds_.screen_scr,
+                              ds_.io + kMaxDrafts + 1 + j, ds_.prob + j, stream_);
+        } else {
+            const int dv = draft_vocab_of(g_.n_vocab);
+            bk::native_mxfp8_mmvq(m_.head().w, w.xq, ds_.logits, E, dv, 1, stream_);
+            bk::sample_tokens(ds_.logits, 1, dv, nullptr, 0, greedy, ds_.io + kMaxDrafts + 1 + j, stream_);
+            bk::row_logprobs(ds_.logits, 1, dv, ds_.io + kMaxDrafts + 1 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride,
+                             ds_.lp_scr, stream_);
+        }
     }
 }
 
@@ -119,7 +127,11 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     m_.experts()->issue_draft_copies();
     m_.experts()->end_draft(1, stream_);
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
-    cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+    if (m_.head_screen()) {
+        cudaMemcpyAsync(ds_.prob_h, ds_.prob, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+    } else {
+        cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+    }
     ds_.pending = n;
     if (pr) prof::get().mtp_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(prof::Clock::now() - t0).count(), std::memory_order_relaxed);
     return {};
@@ -137,7 +149,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
-        conf[i] = std::exp(ds_.lp_h[(size_t) i * bk::kLogprobStride]);
+        conf[i] = m_.head_screen() ? ds_.prob_h[i] : std::exp(ds_.lp_h[(size_t) i * bk::kLogprobStride]);
     }
     ds_.pending = 0;
     if (pr) {

@@ -91,6 +91,7 @@ public:
     const uint16_t* embedding() const { return embd_dev_; }
     const uint16_t* embedding_host() const { return embd_host_; }   ///< null when the table is in VRAM
     const Mx8& head() const { return head_; }
+    const void* head_screen() const { return head_screen_; }
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
@@ -128,6 +129,7 @@ private:
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_;
+    void* head_screen_ = nullptr;
     float *readout_ = nullptr, *output_norm_ = nullptr;
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;

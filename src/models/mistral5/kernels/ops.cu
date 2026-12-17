@@ -352,13 +352,14 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
 }
 
 // Waits for the host doorbell thread to publish the PCIe miss plan (`bell->plan_done == *seq`), copies the plan from
-// mapped host memory into L2-cached device memory with __ldcv, and rebases `d_plan->ptr` to VRAM staging `pcie_buf`.
+// mapped host memory into L2-cached device memory with __ldcv, and rebases `d_plan->ptr` to VRAM staging `pcie_buf`
+// (or keeps direct Host VMM pointers depending on `direct_mode`).
 __global__ void __launch_bounds__(kRingThreads) moe_pcie_prepare_kernel(MoeBell* bell, const uint32_t* __restrict__ seq,
                                                                         const PciePlan* __restrict__ h_plan,
                                                                         PciePlan* __restrict__ d_plan,
                                                                         unsigned long long* __restrict__ d_src,
                                                                         int32_t* __restrict__ d_ng, uint8_t* pcie_buf,
-                                                                        size_t stride, int cap) {
+                                                                        size_t stride, int cap, int direct_mode) {
     namespace bk = basalt::kernels;
     __shared__ uint32_t s_taken;
     __shared__ int s_ng;
@@ -376,12 +377,20 @@ __global__ void __launch_bounds__(kRingThreads) moe_pcie_prepare_kernel(MoeBell*
     __syncthreads();
     const int ng = s_ng;
     if (ng <= 0) return;
-    if (threadIdx.x < ng) {
-        d_src[threadIdx.x] = __ldcv(&h_plan->ptr[threadIdx.x]);
-        d_plan->ptr[threadIdx.x] = (unsigned long long) (pcie_buf + (size_t) threadIdx.x * stride);
-    }
     if (threadIdx.x <= ng) d_plan->start[threadIdx.x] = __ldcv(&h_plan->start[threadIdx.x]);
     __syncthreads();
+    if (threadIdx.x < ng) {
+        const unsigned long long hp = __ldcv(&h_plan->ptr[threadIdx.x]);
+        const int rows_g = d_plan->start[threadIdx.x + 1] - d_plan->start[threadIdx.x];
+        const bool stage = (direct_mode == 0) || (direct_mode == 1 && rows_g >= 2);
+        if (stage) {
+            d_src[threadIdx.x] = hp;
+            d_plan->ptr[threadIdx.x] = (unsigned long long) (pcie_buf + (size_t) threadIdx.x * stride);
+        } else {
+            d_src[threadIdx.x] = 0ull;
+            d_plan->ptr[threadIdx.x] = hp;
+        }
+    }
     const int ne = d_plan->start[ng];
     for (int i = threadIdx.x; i < ne; i += kRingThreads) {
         d_plan->dst[i] = __ldcv(&h_plan->dst[i]);
@@ -389,19 +398,30 @@ __global__ void __launch_bounds__(kRingThreads) moe_pcie_prepare_kernel(MoeBell*
     }
 }
 
-// Coalesced 128-bit zero-copy fetch of staged expert blobs from Host VMM / mapped pinned RAM into VRAM staging.
+// 2D division-free, 4x-unrolled read-only (__ldg) zero-copy fetch from Host VMM / mapped RAM into VRAM staging.
 __global__ void __launch_bounds__(kRingThreads) moe_pcie_fetch_kernel(const unsigned long long* __restrict__ src,
                                                                       const int32_t* __restrict__ ng,
                                                                       uint4* __restrict__ dst, long long per_u4,
                                                                       long long stride_u4) {
-    const int n = *ng;
-    if (n <= 0) return;
-    const long long total = (long long) n * per_u4;
-    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total;
-         i += (long long) gridDim.x * blockDim.x) {
-        const long long k = i / per_u4, off = i - k * per_u4;
-        dst[k * stride_u4 + off] = ((const uint4*) src[k])[off];
+    const int g = (int) blockIdx.y;
+    if (g >= *ng) return;
+    const unsigned long long sp = src[g];
+    if (!sp) return;
+    const uint4* __restrict__ s = reinterpret_cast<const uint4*>(sp);
+    uint4* __restrict__ d = dst + (size_t) g * (size_t) stride_u4;
+    const long long step = (long long) gridDim.x * blockDim.x;
+    long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i + 3 * step < per_u4; i += 4 * step) {
+        const uint4 a0 = __ldg(s + i);
+        const uint4 a1 = __ldg(s + i + step);
+        const uint4 a2 = __ldg(s + i + 2 * step);
+        const uint4 a3 = __ldg(s + i + 3 * step);
+        d[i] = a0;
+        d[i + step] = a1;
+        d[i + 2 * step] = a2;
+        d[i + 3 * step] = a3;
     }
+    for (; i < per_u4; i += step) d[i] = __ldg(s + i);
 }
 
 // Block p: a pair off the card takes row p of the host's rows once its ticket is done; the card's pairs stay.
@@ -494,14 +514,17 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 
 void moe_pcie_stage(MoeBell* bell, const uint32_t* seq, const PciePlan* h_plan, PciePlan* d_plan,
                     unsigned long long* d_src, int32_t* d_ng, uint8_t* pcie_buf, size_t blob_bytes, size_t stride,
-                    int cap, void* stream) {
+                    int cap, int direct_mode, void* stream) {
     if (cap <= 0 || blob_bytes == 0 || (blob_bytes & 15u) != 0 || (stride & 15u) != 0) return;
     const cudaStream_t st = (cudaStream_t) stream;
-    moe_pcie_prepare_kernel<<<1, kRingThreads, 0, st>>>(bell, seq, h_plan, d_plan, d_src, d_ng, pcie_buf, stride, cap);
+    moe_pcie_prepare_kernel<<<1, kRingThreads, 0, st>>>(bell, seq, h_plan, d_plan, d_src, d_ng, pcie_buf, stride, cap,
+                                                        direct_mode);
     check("moe_pcie_prepare");
-    moe_pcie_fetch_kernel<<<48 * 8, kRingThreads, 0, st>>>(d_src, d_ng, (uint4*) pcie_buf, (long long) (blob_bytes / 16),
-                                                           (long long) (stride / 16));
-    check("moe_pcie_fetch");
+    if (direct_mode < 2) {
+        moe_pcie_fetch_kernel<<<dim3(32u, (unsigned) cap), kRingThreads, 0, st>>>(
+            d_src, d_ng, (uint4*) pcie_buf, (long long) (blob_bytes / 16), (long long) (stride / 16));
+        check("moe_pcie_fetch");
+    }
 }
 
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,

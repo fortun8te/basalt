@@ -8,6 +8,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/models/mistral5/mxfp8_screen.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -107,6 +108,8 @@ void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
     const int64_t E = g.n_embd;
     d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E), d.logits = f(g.n_vocab);
     d.lp = f((int64_t) kMaxDrafts * bk::kLogprobStride), d.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab));
+    d.screen_scr = a(mxfp8_screen_scratch_bytes(g.n_vocab));
+    d.prob = f(kMaxDrafts);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
 
@@ -218,13 +221,15 @@ bool Session::init(std::string& err) {
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
     if (m_.mtp()) {
-        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc(&h, 64 * 4 + ((size_t) kMaxDrafts * bk::kLogprobStride + (size_t) kMaxDrafts) * 4,
+                          cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
             return false;
         }
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
+        ds_.prob_h = ds_.lp_h + (size_t) kMaxDrafts * bk::kLogprobStride;
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;

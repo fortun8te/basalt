@@ -5,6 +5,7 @@
 
 #include "models/mistral5/experts.hpp"
 
+#include "basalt/models/mistral5/mxfp8_screen.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
@@ -20,9 +21,30 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 namespace basalt::models::mistral5 {
 namespace {
+
+bool env_head_screen() {
+    const char* s = std::getenv("MISTRAL5_HEAD_SCREEN");
+    if (!s || !s[0]) return true;
+    return std::atoi(s) != 0;
+}
+
+bool env_layer_weights() {
+    const char* s = std::getenv("MISTRAL5_LAYER_WEIGHTS");
+    if (!s || !s[0]) return true;
+    return std::atoi(s) != 0;
+}
+
+// Per-layer VRAM copy proportions for the 28 routed MoE layers + MTP layer 28 (blended 0.5 + 0.5 * hot/mean from
+// multi-domain decode routing traces; layer 28 boosted to eliminate serial MTP CPU misses across 3..7 draft steps).
+constexpr float kLayerSlotWeights[29] = {
+    1.088f, 1.065f, 0.986f, 1.059f, 1.025f, 1.025f, 1.020f, 0.997f, 1.071f, 1.065f,
+    1.031f, 0.867f, 1.020f, 1.093f, 0.992f, 0.963f, 0.941f, 0.963f, 0.980f, 0.884f,
+    0.935f, 0.958f, 1.037f, 1.048f, 0.986f, 1.048f, 0.941f, 0.912f, 1.150f,
+};
 
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
@@ -283,8 +305,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
+    const uint64_t screen_b = (mtp_ && env_head_screen() && mxfp8_screen_supported((int) g.n_embd))
+                                  ? mxfp8_screen_bytes((int) g.n_embd, g.n_vocab)
+                                  : 0;
     const uint64_t need = session_bytes(g, want, kv_, mtp_) + vision_room;
     reserve_mib_ = reserve.mib;
+    if (screen_b > 0 && need + screen_b + (uint64_t) reserve.mib * kMiB <= free_b) {
+        head_screen_ = device_buf(screen_b);
+        if (head_screen_) free_b -= std::min<uint64_t>(free_b, screen_b);
+    }
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
@@ -350,6 +379,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     s.claims_per_row = 16;
     s.victim_half_life = 256;
     s.admit_margin = 2;
+    if (env_layer_weights() && layers == 29)
+        s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
     s.map_ram = true;
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) kMoePairs * g.n_latent * sizeof(float),
@@ -369,6 +400,22 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    if (head_screen_) {
+        try {
+            mxfp8_screen_pack(head_.w, (int) pack_.geo.n_embd, pack_.geo.n_vocab, head_screen_, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                cudaGetLastError();
+                head_screen_ = nullptr;
+            } else {
+                basalt::log::info("basalt mistral5", "head 2-bit screen packed (%.1f MiB, full %lld vocab)",
+                                  (double) mxfp8_screen_bytes((int) pack_.geo.n_embd, pack_.geo.n_vocab) / (double) kMiB,
+                                  (long long) pack_.geo.n_vocab);
+            }
+        } catch (const std::exception& e) {
+            basalt::log::warn("basalt mistral5", "head 2-bit screen disabled: %s", e.what());
+            head_screen_ = nullptr;
+        }
+    }
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
     (void) req;

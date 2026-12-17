@@ -104,6 +104,9 @@ inline void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* 
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm512_setzero_ps();
 
     for (int ip = 0; ip < npairs; ++ip) {
+        if (ip + 2 < npairs) {
+            for (int k = 0; k < R; ++k) _mm_prefetch(reinterpret_cast<const char*>(w[k] + 2 * (ip + 2)), _MM_HINT_T0);
+        }
         __m512i sw[R], aw[R];
         __m512 ws[R];
         for (int k = 0; k < R; ++k) decode_pair(w[k] + 2 * ip, values, m4b, sw[k], aw[k], ws[k]);
@@ -147,8 +150,23 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     const int npairs = n / (2 * QK_MXFP4);
     TokPair512* tb = tok_buf();
     prep_tokens<NT>(y, npairs, tb);
-    float res[2][kMaxT];
+    float res[4][kMaxT];
     int r = r0;
+    if constexpr (NT <= 2) {
+        for (; r + 4 <= r1; r += 4) {
+            const block_mxfp4* w[4] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes),
+                                       (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes),
+                                       (const block_mxfp4*) (w0 + (size_t) (r + 2) * row_bytes),
+                                       (const block_mxfp4*) (w0 + (size_t) (r + 3) * row_bytes)};
+            rows_dot<4, NT>(w, npairs, tb, res);
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = res[0][t];
+                out[t][r + 1] = res[1][t];
+                out[t][r + 2] = res[2][t];
+                out[t][r + 3] = res[3][t];
+            }
+        }
+    }
     for (; r + 2 <= r1; r += 2) {
         const block_mxfp4* w[2] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes),
                                    (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes)};

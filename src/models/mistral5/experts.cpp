@@ -33,11 +33,23 @@ constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 
 float env_pcie_frac() {
     const char* s = std::getenv("MISTRAL5_PCIE_FRAC");
-    if (!s || !s[0]) return 0.45f;
+    if (!s || !s[0]) return 0.40f;
     char* end = nullptr;
     const float v = std::strtof(s, &end);
-    if (end == s || !std::isfinite(v)) return 0.45f;
+    if (end == s || !std::isfinite(v)) return 0.40f;
     return std::clamp(v, 0.0f, 1.0f);
+}
+
+int env_pcie_min_miss() {
+    const char* s = std::getenv("MISTRAL5_PCIE_MIN_MISS");
+    if (!s || !s[0]) return 5;
+    return std::max(0, std::atoi(s));
+}
+
+int env_pcie_direct() {
+    const char* s = std::getenv("MISTRAL5_PCIE_DIRECT");
+    if (!s || !s[0]) return 0;
+    return std::clamp(std::atoi(s), 0, 2);
 }
 }  // namespace
 
@@ -60,7 +72,9 @@ struct TierExperts::Impl {
     size_t pcie_stride = 0;
     size_t pcie_blob_bytes = 0;
     int pcie_cap = 0;
-    float pcie_frac = 0.45f;
+    float pcie_frac = 0.40f;
+    int pcie_min_miss = 5;
+    int pcie_direct = 0;
     std::string dump_prof_path;
     std::vector<uint64_t> prof_counts;
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
@@ -190,9 +204,10 @@ struct TierExperts::Impl {
         }
 
         int n_pcie = 0;
-        if (pcie_cap > 0 && pcie_frac > 0.f && n_map > 0) {
-            int want = pcie_frac >= 0.99f ? nm : (int) std::lround((double) nm * (double) pcie_frac);
-            if (want == 0 && pcie_frac >= 0.35f && nm >= 2) want = 1;
+        if (pcie_cap > 0 && pcie_frac > 0.f && n_map > 0 && nm > pcie_min_miss) {
+            const int excess = nm - pcie_min_miss;
+            int want = pcie_frac >= 0.99f ? nm : (int) std::lround((double) excess * (double) pcie_frac);
+            if (want == 0 && pcie_frac >= 0.25f) want = 1;
             n_pcie = std::min(want, std::min(n_map, pcie_cap));
         }
         if (n_pcie > 0 && n_pcie < nm) {
@@ -419,6 +434,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.k = g.n_used;
     p.width = g.n_latent;
     p.pcie_frac = env_pcie_frac();
+    p.pcie_min_miss = env_pcie_min_miss();
+    p.pcie_direct = env_pcie_direct();
     if (const char* dp = std::getenv("MISTRAL5_DUMP_PROF"); dp && dp[0]) {
         p.dump_prof_path = dp;
         p.prof_counts.assign((size_t) n_layers * (size_t) g.n_expert, 0);
@@ -489,8 +506,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         for (const uint8_t* db : p.dev_blob) n_map += db != nullptr;
         p.server = std::thread([&p] { p.serve(); });
         basalt::log::info("basalt mistral5",
-                          "experts: the card's from its tables, the others through the doorbell (%d pool workers, pcie_cap=%d frac=%.2f mappable=%zu)",
-                          tier.pool()->workers(), p.pcie_cap, p.pcie_frac, n_map);
+                          "experts: the card's from its tables, the others through the doorbell (%d pool workers, pcie_cap=%d frac=%.2f min_miss=%d direct=%d mappable=%zu)",
+                          tier.pool()->workers(), p.pcie_cap, p.pcie_frac, p.pcie_min_miss, p.pcie_direct, n_map);
     }
     return out;
 }
@@ -550,7 +567,7 @@ void TierExperts::run_pcie(int l, int rows, const void* exq, float* out, cudaStr
     Impl& p = *impl_;
     if (p.pcie_cap <= 0 || p.pcie_frac <= 0.f) return;
     moe_pcie_stage(p.bell_dev, p.seq, p.h_plan_dev, p.d_plan, p.d_pcie_src, p.d_pcie_ng, p.pcie_buf, p.pcie_blob_bytes,
-                   p.pcie_stride, p.pcie_cap, stream);
+                   p.pcie_stride, p.pcie_cap, p.pcie_direct, stream);
     const int pairs = rows * p.k;
     bk::native_expert_grouped(p.pcie_layout, p.d_plan->ptr, p.d_plan->start, p.d_pcie_ng, p.d_plan->dst, p.d_plan->tok,
                               std::min(pairs, p.pcie_cap), pairs, exq, p.pcie_scr, out, stream);

@@ -98,8 +98,8 @@ __global__ void __launch_bounds__(kThreads) write_kernel(float* __restrict__ str
     float wr[kStreams], ret[kStreams];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-        wr[s] = 2.0f * sigmoidf(wl[s]);
-        ret[s] = 1.0f - max_forget * sigmoidf(-rl[s]);
+        wr[s] = (float) (2.0 / (1.0 + exp(-(double) wl[s])));
+        ret[s] = (float) (1.0 - (double) max_forget / (1.0 + exp((double) rl[s])));
     }
     float* x = streams + (size_t) r * kStreams * width;
     const float* u = update + (size_t) r * width;

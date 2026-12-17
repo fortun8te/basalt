@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import pathlib
@@ -84,7 +85,7 @@ def mxfp8_scaled(x: np.ndarray, scales: np.ndarray | None) -> bytes:
     else:
         s = np.ascontiguousarray(scales, dtype=np.float32).reshape(rows, K // 32)
         bits = s.view(np.uint32)
-        if ((bits & np.uint32(0x807FFFFF)) != 0).any():
+        if not np.isfinite(s).all() or (s <= 0).any() or ((bits & np.uint32(0x7FFFFF)) != 0).any():
             raise S.ConvertError("an MXFP8 scale is not a positive power of two")
         e = (bits >> np.uint32(23)).astype(np.int32) - 127
     work = np.ldexp(b, -e[:, :, None]).astype(np.float32)
@@ -115,16 +116,23 @@ class Checkpoint:
         self.t: dict[str, tuple[str, int, str, list[int], int]] = {}
         for p in self.files:
             head, base = S.read_safetensors_header(p)
+            size = p.stat().st_size
             for k, v in head.items():
                 if k == "__metadata__":
                     continue
                 a, b = v["data_offsets"]
+                if k in self.t:
+                    raise S.ConvertError(f"{p}: duplicate tensor {k}")
+                if not 0 <= a <= b <= size - base:
+                    raise S.ConvertError(f"{p}: invalid byte range for {k}")
                 self.t[k] = (str(p), base + a, v["dtype"], list(v["shape"]), b - a)
 
     def need(self, name: str, dtype, shape=None):
         if name not in self.t:
             raise S.ConvertError(f"missing tensor {name}")
-        _, _, dt, sh, _ = self.t[name]
+        _, _, dt, sh, length = self.t[name]
+        if dt == "U8" and length != math.prod(sh):
+            raise S.ConvertError(f"{name}: {length} bytes for U8 shape {sh}")
         if dt not in ((dtype,) if isinstance(dtype, str) else dtype):
             raise S.ConvertError(f"{name}: dtype {dt}, expected {dtype}")
         if shape is not None and list(shape) != sh:
@@ -410,7 +418,7 @@ class Experts:
         self.layers = []
         off = 0
         for li, p in enumerate(self.prefixes):
-            for e in (0, g.n_expert - 1):
+            for e in range(g.n_expert):
                 for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
                     ck.need(f"{p}experts.{e}.{role}.weight", "U8", [rows, cols // 2])
                     ck.need(f"{p}experts.{e}.{role}.weight_scale", "U8", [rows, cols // 32])

@@ -301,8 +301,102 @@ __global__ void __launch_bounds__(256, 4) native_gu_mxfp4_cpasync_kernel(
                            grp_start, n_groups, ent_tok, xq, L, gate, up);
 }
 
+template<int NC, bool EXACT_N>
+__device__ __forceinline__ void mxfp4_gu_rows2_768_pass(const uint8_t* __restrict__ wr0, uint8_t* __restrict__ sw_w,
+                                                        const block_q8_1* __restrict__ xq, const int (&off)[NC], int n,
+                                                        int lane, float* __restrict__ dst, int e, int64_t n_ff, int r0) {
+    constexpr int kRowB = 24 * 17;   // 408 bytes
+    const int kbx0 = lane >> 1;
+    const int iqs = (lane & 1) << 1;
+    float s0[NC], s1[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        s0[c] = 0.0f;
+        s1[c] = 0.0f;
+    }
+    __syncwarp();
+    // 2 contiguous rows = 816 bytes = 51 x 16 bytes (16-byte aligned since r0 is even).
+    mxfp4_cp_async_ca_16(sw_w + lane * 16, wr0 + lane * 16);
+    if (lane < 19) mxfp4_cp_async_ca_16(sw_w + (32 + lane) * 16, wr0 + (32 + lane) * 16);
+    mxfp4_cp_async_commit();
+    mxfp4_cp_async_wait<0>();
+    __syncwarp();
+    {
+        const Split<39>::W w0 = mxfp4_load_smem(sw_w, kbx0, iqs);
+        const Split<39>::W w1 = mxfp4_load_smem(sw_w + kRowB, kbx0, iqs);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const Mxfp4Q8Half xh = mxfp4_load_q8_half(xq + off[c] + kbx0, iqs);
+                s0[c] += mxfp4_apply_q8_half(w0, xh);
+                s1[c] += mxfp4_apply_q8_half(w1, xh);
+            }
+        }
+    }
+    if (lane < 16) {
+        const int kbx1 = 16 + kbx0;
+        const Split<39>::W w0 = mxfp4_load_smem(sw_w, kbx1, iqs);
+        const Split<39>::W w1 = mxfp4_load_smem(sw_w + kRowB, kbx1, iqs);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const Mxfp4Q8Half xh = mxfp4_load_q8_half(xq + off[c] + kbx1, iqs);
+                s0[c] += mxfp4_apply_q8_half(w0, xh);
+                s1[c] += mxfp4_apply_q8_half(w1, xh);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            const float v0 = warp_sum(s0[c]);
+            const float v1 = warp_sum(s1[c]);
+            if (lane == 0) dst[static_cast<size_t>(e + c) * n_ff + r0 + 0] = v0;
+            if (lane == 1) dst[static_cast<size_t>(e + c) * n_ff + r0 + 1] = v1;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256, 4) native_gu_mxfp4_cpasync_768_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
+    NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
+    __shared__ alignas(16) uint8_t sw[8 * 816];
+    const int bx = static_cast<int>(blockIdx.x), by = static_cast<int>(blockIdx.y), gy = static_cast<int>(gridDim.y);
+    const int warp = static_cast<int>(threadIdx.x >> 5), lane = static_cast<int>(threadIdx.x & 31);
+    const int ng = *n_groups;
+    if (ng <= gy) pdl_launch_dependents();
+    if (by >= ng) return;
+    const int row0 = 2 * (bx * GU_ROWS + warp);
+    if (row0 >= 2 * L.n_ff) return;
+    const bool is_up = row0 >= L.n_ff;
+    const int r0 = is_up ? row0 - static_cast<int>(L.n_ff) : row0;
+    const size_t w_off = (is_up ? L.up_off : 0) + static_cast<size_t>(r0) * L.gu_row;
+    uint8_t* sw_w = sw + warp * 816;
+    float* dst = is_up ? up : gate;
+    for (int g = by; g < ng; g += gy) {
+        const uint8_t* wr0 = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + w_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const int off1[1] = {ent_tok[e] * 24};
+                mxfp4_gu_rows2_768_pass<1, true>(wr0, sw_w, xq, off1, 1, lane, dst, e, L.n_ff, r0);
+            } else if (n == 2) {
+                const int off2[2] = {ent_tok[e] * 24, ent_tok[e + 1] * 24};
+                mxfp4_gu_rows2_768_pass<2, true>(wr0, sw_w, xq, off2, 2, lane, dst, e, L.n_ff, r0);
+            } else {
+                int off[GRP_NC];
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * 24;
+                mxfp4_gu_rows2_768_pass<GRP_NC, false>(wr0, sw_w, xq, off, n, lane, dst, e, L.n_ff, r0);
+            }
+        }
+    }
+}
+
 template<int NFF_BLKS, bool DEP = false>
-__global__ void __launch_bounds__(256, 4) native_down_mxfp4_cpasync_kernel(
+__global__ void __launch_bounds__(256, NFF_BLKS > 80 ? 2 : 4) native_down_mxfp4_cpasync_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst, const block_q8_1* __restrict__ hq,
     NativeExpertLayout L, float* __restrict__ out) {
@@ -318,9 +412,14 @@ inline bool mxfp4_gu_cpasync_usable(const NativeExpertLayout& L) {
            L.gu_row % 16 == 0 && L.up_off % 16 == 0 && L.bytes % 16 == 0;
 }
 
+inline bool mxfp4_gu_cpasync_768_usable(const NativeExpertLayout& L) {
+    return L.gu_type == 39 && L.up_type == 39 && L.n_embd == 768 && L.n_ff % 2 == 0 &&
+           L.gu_row == 24 * 17 && L.up_off % 16 == 0 && L.bytes % 16 == 0;
+}
+
 inline bool mxfp4_down_cpasync_usable(const NativeExpertLayout& L) {
-    return L.d_type == 39 && (L.n_ff == 2304 || L.n_ff == 2048) && L.n_embd % 2 == 0 && L.down_off % 16 == 0 &&
-           L.bytes % 16 == 0;
+    return L.d_type == 39 && (L.n_ff == 4096 || L.n_ff == 2304 || L.n_ff == 2048) && L.n_embd % 2 == 0 &&
+           L.down_off % 16 == 0 && L.bytes % 16 == 0;
 }
 
 }  // namespace

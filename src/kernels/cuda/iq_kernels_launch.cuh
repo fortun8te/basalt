@@ -228,6 +228,11 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             native_gu_mxfp4_cpasync_kernel<<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
+        if (allow_mma && !g_old_kernels && mxfp4_cpasync && mxfp4_gu_cpasync_768_usable(L)) {
+            const dim3 g2((unsigned) ((2 * L.n_ff + 2 * GU_ROWS - 1) / (2 * GU_ROWS)), grid.y);
+            native_gu_mxfp4_cpasync_768_kernel<<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
         if (!g_old_kernels && L.n_embd == 2048) {
             native_gu_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
@@ -285,7 +290,10 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     else if constexpr (TD == 39) {
         if (!g_grouped_v1 && mxfp4_cpasync && mxfp4_down_cpasync_usable(L)) {
             const dim3 gd16((unsigned) ((L.n_embd + 15) / 16), grid.y);
-            if (L.n_ff == 2304) {
+            if (L.n_ff == 4096) {
+                if (dep) launch_dependent(native_down_mxfp4_cpasync_kernel<128, true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                else native_down_mxfp4_cpasync_kernel<128, false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            } else if (L.n_ff == 2304) {
                 if (dep) launch_dependent(native_down_mxfp4_cpasync_kernel<72, true>, gd16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 else native_down_mxfp4_cpasync_kernel<72, false><<<gd16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             } else {

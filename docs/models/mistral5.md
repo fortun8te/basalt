@@ -75,6 +75,12 @@ layer on a 32 GB card), placed by the shared expert tier.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer keeps one FP8 row of 528
   bytes and one indexer row of 132 bytes a position, about 5.3 KB a position in all. 262,144 positions take about 1.4 GB.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8.
+- **Elastic KV:** with a context above 32,768 the caches reserve the whole context's addresses and back 32K, 64K, 128K
+  and then 256K positions as a conversation reaches them, taking the room from the tier's copies; a new conversation
+  gives it back. The tier starts with what the whole context would have held (on a 16 GB card, 97 instead of 74 experts
+  a layer at 262,144). `MISTRAL5_ELASTIC_KV=0` backs the whole context at start.
+- **Pictures:** an encode borrows its buffers (0.85 GiB at the largest picture) from the tier's copies while it runs;
+  `MISTRAL5_VISION_RESERVE=1` holds them beside the tier instead.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs.
 
@@ -94,6 +100,12 @@ tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--max-running N` (2 to 4) with `MISTRAL5_LANES=1`: experimental lanes. The windows of N conversations run as one
+  forward (one graph per shape): the projections, the head and the card's experts read their weights once for all the
+  rows, and each lane's DeltaProduct and attention run over its own state. On a 16 GB card with most experts in RAM the
+  lanes route to different experts, so the CPU's share grows with them: two lanes measured 96 tokens/s together against
+  106 taking turns. Off by default.
+- `MISTRAL5_STAGE_PROF=1`: per-stage times of decode windows (every 8) and of each prompt chunk, in the engine log.
 
 ## Inspecting a GGUF candidate
 

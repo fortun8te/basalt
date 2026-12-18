@@ -61,6 +61,7 @@ Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
     experts_.reset();   // its thread first, then the tier it reads
+    if (lane_stream_) cudaStreamDestroy(lane_stream_);
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
     for (void* p : dev_) cudaFree(p);
@@ -69,6 +70,14 @@ Mistral5Model::~Mistral5Model() {
 }
 
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
+
+cudaStream_t Mistral5Model::lane_stream() const {
+    if (!lane_stream_ && cudaStreamCreateWithFlags(&lane_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        cudaGetLastError();
+        lane_stream_ = nullptr;
+    }
+    return lane_stream_;
+}
 
 bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(); }
 
@@ -309,7 +318,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const uint64_t screen_b = (mtp_ && env_head_screen() && mxfp8_screen_supported((int) g.n_embd))
                                   ? mxfp8_screen_bytes((int) g.n_embd, g.n_vocab)
                                   : 0;
-    const uint64_t need = session_bytes(g, want, kv_, mtp_) + vision_room;
+    // a picture's buffers borrow from the tier while it is read (Session::encode_image); MISTRAL5_VISION_RESERVE=1 keeps
+    // the old reservation beside the tier
+    const char* vr = std::getenv("MISTRAL5_VISION_RESERVE");
+    lanes_ = std::clamp(req.sessions, 1, kMaxLanes);   // more than 1 only with MISTRAL5_LANES=1 (adapter max_slots)
+    const uint64_t need = session_bytes(g, want, kv_, mtp_) * (uint64_t) lanes_ + ((vr && vr[0] == '1') ? vision_room : 0);
     reserve_mib_ = reserve.mib;
     if (screen_b > 0 && need + screen_b + (uint64_t) reserve.mib * kMiB <= free_b) {
         head_screen_ = device_buf(screen_b);
@@ -429,9 +442,12 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
     (void) req;
-    auto s = make_session(*this, err);
-    if (!s) return {model::Status::Error, "mistral5: " + err};
-    sessions.push_back(std::move(s));
+    for (int i = 0; i < lanes_; ++i) {
+        auto s = make_session(*this, err);
+        if (!s) return {model::Status::Error, "mistral5: " + err};
+        sessions.push_back(std::move(s));
+    }
+    if (lanes_ > 1) basalt::log::info("basalt mistral5", "%d lanes: their windows batch into one forward of up to %d rows", lanes_, kRows);
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};

@@ -20,6 +20,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!ensure_positions(r.pos + r.n_tokens, err)) return {model::Status::Refused, "mistral5: " + err};
     stale_ = true;   // until the window is in
     const bool pr = prof::on();
     const auto ts0 = pr ? prof::Clock::now() : prof::Clock::time_point{};
@@ -53,6 +54,140 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         prof::maybe_report();
     }
     stale_ = false;
+    return {};
+}
+
+// Lanes: the windows of n conversations as one forward on this session's stream (this one first, rows [0, n0)). Every
+// product, the experts and the head read their weights once for all the rows; each lane's DeltaProduct and attention
+// run over its own state and cache; each session ends as after its own decode_window. A row's result does not depend
+// on the rows beside it, so a lane's picks are its solo window's.
+model::Result Session::decode_batch(model::ModelSession* const* sessions, const model::DecodeRequest* reqs, int n) {
+    Session* S[kMaxLanes] = {};
+    const model::DecodeRequest* R[kMaxLanes] = {};
+    int total = 0, k = 1;
+    bool batch = n > 1 && n <= kMaxLanes;
+    for (int i = 0; batch && i < n; ++i) {
+        Session* s = static_cast<Session*>(sessions[i]);
+        batch = s != nullptr && reqs[i].n_tokens >= 1 && reqs[i].tokens != nullptr;
+        for (int j = 0; batch && j < i; ++j) batch = sessions[j] != sessions[i];
+        if (!batch) break;
+        total += reqs[i].n_tokens;
+        if (s == this) {
+            S[0] = s;
+            R[0] = &reqs[i];
+        } else if (k < kMaxLanes) {
+            S[k] = s;
+            R[k++] = &reqs[i];
+        }
+    }
+    if (!batch || !S[0] || k != n || total > kRows) {
+        for (int i = 0; i < n; ++i)
+            if (model::Result r = sessions[i]->decode_window(reqs[i]); !r.ok()) return r;
+        return {};
+    }
+    // the round's work on this session's stream: the other lanes' own streams drained, then lent to it
+    cudaStream_t own[kMaxLanes] = {};
+    for (int i = 0; i < n; ++i) {
+        own[i] = S[i]->stream_;
+        if (S[i] != this) {
+            cudaStreamSynchronize(own[i]);
+            S[i]->stream_ = stream_;
+        }
+    }
+    struct Restore {
+        Session** s;
+        cudaStream_t* own;
+        int n;
+        ~Restore() {
+            for (int i = 0; i < n; ++i) s[i]->stream_ = own[i];
+        }
+    } restore{S, own, n};
+    std::string err;
+    Lane lanes[kMaxLanes];
+    int32_t tok[kRows], pos[kRows];
+    int r0 = 0;
+    for (int i = 0; i < n; ++i) {
+        Session& s = *S[i];
+        const model::DecodeRequest& r = *R[i];
+        if (s.stale_ && r.pos > 0) return stale();
+        if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
+        if (!s.prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+        if (!s.ensure_positions(r.pos + r.n_tokens, err)) return {model::Status::Refused, "mistral5: " + err};
+        s.stale_ = true;
+        if (!s.settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
+        s.hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) s.hist_.size()));
+        lanes[i] = Lane{&s, r0, r.n_tokens, s.keys_of(r.pos + r.n_tokens - 1)};
+        for (int t = 0; t < r.n_tokens; ++t) {
+            tok[r0 + t] = r.tokens[t];
+            pos[r0 + t] = (int32_t) (r.pos + t);
+        }
+        r0 += r.n_tokens;
+    }
+    TierExperts* ex = m_.experts();
+    if (!ex->begin_window(stream_, err)) return {model::Status::Error, "mistral5: " + err};
+    stage_rows(w_, tok, pos, total);
+    bool any_head = false;
+    for (int i = 0; i < n; ++i) {
+        S[i]->lookups_ += (int64_t) R[i]->n_tokens * g_.n_used * g_.n_moe;
+        any_head = any_head || R[i]->row_tokens || R[i]->next_token || R[i]->logits;
+    }
+    bool ok = true;
+    try {
+        // a batch shape's graph (the lanes' sessions, rows and keys' bounds): its first window runs direct, the next captures
+        std::vector<int64_t> key{n, any_head ? 1 : 0};
+        for (int i = 0; i < n; ++i) {
+            key.push_back((int64_t) (intptr_t) S[i]);
+            key.push_back(R[i]->n_tokens);
+            key.push_back(lanes[i].keys);
+        }
+        const auto run = [&] {
+            embed_streams(m_.embedding(), w_.io, total, g_.n_embd, w_.streams, stream_);
+            body_lanes(w_, lanes, n, total, any_head ? total : 0, true);
+        };
+        if (auto it = batch_graphs_.find(key); it != batch_graphs_.end()) {
+            ok = it->second.launch(stream_, err);
+        } else if (batch_direct_.insert(key).second) {
+            run();
+        } else {
+            core::CapturedGraph gr;
+            ok = gr.begin(stream_, err);
+            if (ok) {
+                run();
+                ok = gr.end(stream_, err) && gr.launch(stream_, err);
+            }
+            if (ok) batch_graphs_.emplace(std::move(key), std::move(gr));
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        ok = false;
+    }
+    ex->issue_copies();
+    ex->end_window(total, stream_);
+    if (!ok || !check(err) || ex->failed(err)) return {model::Status::Error, "mistral5: " + err};
+    const size_t V = (size_t) g_.n_vocab;
+    for (int i = n - 1; i >= 0; --i) {   // this session's own rows last: the others' copies read them first
+        Session& s = *S[i];
+        const model::DecodeRequest& r = *R[i];
+        s.win_pos_ = r.pos;
+        s.win_rows_ = r.n_tokens;
+        s.win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
+        s.hist_.insert(s.hist_.end(), r.tokens, r.tokens + r.n_tokens);
+        const bool want = r.row_tokens || r.next_token || r.logits;
+        const int head = !want ? 0 : r.row_tokens ? r.n_tokens : 1;
+        s.head_rows_ = head;
+        if (!want) continue;
+        const int first = lanes[i].r0 + lanes[i].n - head;
+        if (&s != this || first != 0)
+            cudaMemcpyAsync(s.logits_, logits_ + (size_t) first * V, (size_t) head * V * 4, cudaMemcpyDeviceToDevice, stream_);
+        const int32_t* p = s.draw(r, 0, head, err);
+        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
+        if (r.row_tokens) std::copy(p, p + r.n_tokens, r.row_tokens);
+        if (r.next_token) *r.next_token = p[head - 1];
+        if (r.logits && core::device_copy(r.logits, s.logits_ + (size_t) (head - 1) * V, V * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return {model::Status::Error, "mistral5: copying the logits failed"};
+    }
+    if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
+    for (int i = 0; i < n; ++i) S[i]->stale_ = false;
     return {};
 }
 

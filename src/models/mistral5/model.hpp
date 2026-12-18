@@ -9,6 +9,8 @@
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
 
+#include <cuda_runtime.h>
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -75,6 +77,8 @@ struct MtpWeights {
 class TierExperts;
 class PromptPath;
 
+constexpr int kMaxLanes = 4;   ///< conversations batched in one window at most (their rows share its kRows)
+
 class Mistral5Model final : public model::LoadedModel {
 public:
     Mistral5Model();
@@ -109,6 +113,11 @@ public:
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
     void set_prompt(PromptPath* p) const { prompt_ = p; }
+    /// The conversations the model serves at once (--max-running, at most kMaxLanes).
+    int lanes() const { return lanes_; }
+    /// With lanes, every session's work runs on this one stream: the experts' doorbell serves one window or draft chain
+    /// at a time, so no two sessions' rings may interleave.
+    cudaStream_t lane_stream() const;
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -145,6 +154,8 @@ private:
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
     mutable PromptPath* prompt_ = nullptr;
+    int lanes_ = 1;
+    mutable cudaStream_t lane_stream_ = nullptr;
 };
 
 /// A session over `model`; null with `err` set.

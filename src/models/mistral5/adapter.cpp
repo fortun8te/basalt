@@ -9,6 +9,7 @@
 #include "pretok_cased.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -56,7 +57,12 @@ public:
     }
     // one card, or the experts' blocks of layers on peer cards
     program::GpuModes gpu_modes() const override { return {2, 0, 0}; }
-    int max_slots() const override { return 1; }
+    // --max-running N: lanes batched into one window (experimental: MISTRAL5_LANES=1; on one 16 GB card the lanes route to
+    // different experts, so they share the GPU's weights but not the CPU's misses)
+    int max_slots() const override {
+        const char* v = std::getenv("MISTRAL5_LANES");
+        return v && v[0] == '1' ? kMaxLanes : 1;
+    }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {

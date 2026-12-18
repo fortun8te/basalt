@@ -9,6 +9,7 @@
 // the next call, whose position says how many rows were kept, moves the kept state on by those rows (settle).
 #pragma once
 
+#include "basalt/core/elastic_array.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -19,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -51,7 +53,17 @@ struct Work {
     int32_t* sel = nullptr;                                     // [pass][top_k]
     void* attn_scr = nullptr;
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
+    void* region = nullptr;                                     // proj, conv, go, gn, att and ffh, end to end
+    size_t region_bytes = 0;
 };
+
+/// Elastic KV (default; MISTRAL5_ELASTIC_KV=0 turns it off): the attention caches reserve the whole context's addresses
+/// and back the positions a conversation reaches, in powers of two from kKvBase (an attention row reads every key below
+/// keys_of(), a power of two), lending the tier's copies as they grow; a new conversation gives them back.
+constexpr int64_t kKvBase = 32768;
+bool elastic_kv(int64_t context);
+/// The positions the caches back at start: the whole context, or kKvBase when elastic.
+int64_t kv_start_positions(int64_t context);
 
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
@@ -106,9 +118,18 @@ public:
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
+    // lanes (--max-running N): the windows of several conversations in one forward, the weights and experts read once
+    int batch_rows() const override { return m_.lanes() > 1 ? kRows : 0; }
+    model::Result decode_batch(model::ModelSession* const* sessions, const model::DecodeRequest* reqs, int n) override;
 
 private:
     friend class PromptPath;
+    /// A lane of a batched window: its session, its rows [r0, r0 + n) and its keys' bound.
+    struct Lane {
+        Session* s;
+        int r0, n;
+        int64_t keys;
+    };
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
@@ -117,6 +138,11 @@ private:
     bool work_init(Work& w, int R, std::string& err);
     bool settle(int64_t pos, std::string& err);
     int64_t keys_of(int64_t last) const;
+    /// Elastic KV: the caches back at least `positions` positions (keys_of of the last one included), the tier lending its
+    /// copies when the card is short. Call between windows (no prompt path open).
+    bool ensure_positions(int64_t positions, std::string& err);
+    /// Elastic KV: the cells past what `positions` needs given back, the tier taking the room again.
+    void trim_positions(int64_t positions);
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
@@ -125,6 +151,11 @@ private:
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
     void body(Work& w, int rows, int head, int64_t keys, bool window);
+    /// body over the lanes' rows: every product and the experts over all rows, each lane's mixer over its own state.
+    void body_lanes(Work& w, const Lane* lanes, int nl, int rows, int head, bool window);
+    /// The rows' tokens and positions (each its own) to the card.
+    void stage_rows(Work& w, const int32_t* tokens, const int32_t* pos, int rows);
+    void chunk_prof_done(int rows);
     void gdp(Work& w, const BlockWeights& b, int rows, bool window);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out);
@@ -147,6 +178,7 @@ private:
     Mistral5Model& m_;
     const Geometry& g_;
     cudaStream_t stream_ = nullptr;
+    bool own_stream_ = true;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     Work w_;                                  // a window's
@@ -158,6 +190,8 @@ private:
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
+    std::map<std::vector<int64_t>, core::CapturedGraph> batch_graphs_;   // lanes' windows by their sessions, rows and keys
+    std::set<std::vector<int64_t>> batch_direct_;
     std::set<uint64_t> direct_;
     float* logits_ = nullptr;                // [kRows][V]
     float* lp_ = nullptr;
@@ -181,6 +215,10 @@ private:
     int head_rows_ = 0;
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
+    std::vector<std::unique_ptr<core::ElasticArray>> kv_ea_;   // elastic KV: every cache's rows and indexer rows
+    std::vector<size_t> kv_row_;                                // their bytes a position
+    int64_t backed_ = 0;                                        // positions every cache backs
+    bool elastic_ = false;
 };
 
 }  // namespace basalt::models::mistral5

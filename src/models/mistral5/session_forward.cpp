@@ -60,9 +60,9 @@ struct StageTimer {
         cudaEventElapsedTime(&dt, a, b);
         ms[idx] += dt;
     }
-    void finish_win() {
-        if (++wins % 8 == 0) {
-            const double inv = 1.0 / 8.0;
+    void finish_win(int every = 8) {
+        if (++wins % every == 0) {
+            const double inv = 1.0 / (double) every;
             double tot = 0.0;
             for (double v : ms) tot += v * inv;
             basalt::log::info("basalt mistral5",
@@ -79,6 +79,13 @@ StageTimer& stage_timer() {
 }
 }  // namespace
 
+// MISTRAL5_STAGE_PROF: a prompt chunk's stages, one line a chunk (its rows in `rows`).
+void Session::chunk_prof_done(int rows) {
+    if (!stage_prof_on()) return;
+    basalt::log::info("basalt mistral5", "m5stage chunk of %d rows:", rows);
+    stage_timer().finish_win(1);
+}
+
 // A call's tokens and positions (pos0..) to the card.
 void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     const int slot = (int) (stage_n_++ % kStage);
@@ -87,6 +94,18 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens ? tokens[i] : 0;
         io[w.R + i] = (int32_t) (pos0 + i);
+    }
+    cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    cudaEventRecord(stage_ev_[slot], stream_);
+}
+
+void Session::stage_rows(Work& w, const int32_t* tokens, const int32_t* pos, int rows) {
+    const int slot = (int) (stage_n_++ % kStage);
+    core::window_sync::host_sync(stage_ev_[slot]);
+    int32_t* io = io_h_ + (size_t) slot * 2 * kRows;
+    for (int i = 0; i < rows; ++i) {
+        io[i] = tokens[i];
+        io[w.R + i] = pos[i];
     }
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
@@ -257,7 +276,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    const bool sp = stage_prof_on() && rows <= kRows && ring && mw.layer < g_.n_moe;
+    const bool sp = stage_prof_on() && ring && mw.layer < g_.n_moe;
     if (rows <= kRows && ring && m_.experts()->off_card()) {
         if (sp) stage_timer().mark_start(stream_);
         m_.experts()->run_pcie(mw.layer, rows, w.exq, w.ex_rows, stream_);
@@ -296,10 +315,15 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
+    const Lane one{this, 0, rows, keys};
+    body_lanes(w, &one, 1, rows, head, window);
+}
+
+void Session::body_lanes(Work& w, const Lane* lanes, int nl, int rows, int head, bool window) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
-    const bool sp = window && stage_prof_on();
+    const bool sp = stage_prof_on() && (window || rows > kRows);   // a prompt chunk's stages too
     bk::PdlScope pdl(window && !sp && pdl_enabled(), true);
     for (const BlockWeights& b : m_.blocks()) {
         if (b.b.kind == Kind::Mlp) {
@@ -320,8 +344,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         }
         if (sp) stage_timer().mark_start(stream_);
         read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
-        if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window);
-        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd);
+        for (int i = 0; i < nl; ++i) {   // each lane's mixer over its own state and cache; the mixer's scratch is shared
+            const Lane& L = lanes[i];
+            Work v = w;
+            v.xa = w.xa + (size_t) L.r0 * E;
+            v.upd = w.upd + (size_t) L.r0 * E;
+            if (b.b.kind == Kind::Gdp) L.s->gdp(v, b, L.n, window);
+            else L.s->sdsa(v, b.sdsa, L.s->caches_[(size_t) b.state], v.xa, L.n, pos + L.r0, L.keys, v.upd);
+        }
         write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, rows, E, stream_);
         if (sp) stage_timer().mark_end(b.b.kind == Kind::Gdp ? StageTimer::kGdp : StageTimer::kSdsa, stream_);
         if (b.moe.layer < 0) continue;
@@ -335,7 +365,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
     }
     if (sp) stage_timer().mark_start(stream_);
     read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_);
-    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    if (window)
+        for (int i = 0; i < nl; ++i)
+            cudaMemcpyAsync(lanes[i].s->tap_, w.hn + (size_t) lanes[i].r0 * E, (size_t) lanes[i].n * E * 4, cudaMemcpyDeviceToDevice,
+                            stream_);
     if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
     if (sp) stage_timer().mark_end(StageTimer::kHead, stream_);
 }
